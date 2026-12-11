@@ -4,21 +4,23 @@
   "private": true,
   "type": "module",
   "description": "WebGPU radix sort with one sweep",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "scripts": {
     "dev": "vite",
     "dev:phone": "vite --mode phone",
     "build": "tsc -p tsconfig.json && vite build",
     "typecheck": "tsc -p tsconfig.json"
   },
-  "dependencies": {
-    "three": "0.187.0",
-    "webgpu-radix-sort": "1.0.7"
-  },
   "devDependencies": {
     "@types/three": "0.187.0",
     "@vitejs/plugin-basic-ssl": "2.3.0",
     "@webgpu/types": "0.1.74",
+    "three": "0.187.0",
     "typescript": "7.0.2",
-    "vite": "8.3.8"
+    "vite": "8.3.8",
+    "webgpu-radix-sort": "1.0.7"
   }
 }

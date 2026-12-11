@@ -145,6 +145,9 @@ function pristine(keys: Uint32Array) {
  * GPU milliseconds per `sort`, GPU_REPEATS of (reset, sort) in one command buffer minus GPU_REPEATS
  * resets, by the page's GPU time choice:
  *   - timestamps: an empty marker pass writing a timestamp at its end before and after each batch;
+ *   - dispatch: the same, but each marker pass runs one tiny dispatch and writes timestamps at its
+ *     beginning and end, as three's working timestamps do. Empty markers lose the device on WebKit;
+ *     this tests whether markers that do work don't;
  *   - submit: wall clock from submitting each batch to the queue finishing it, the median of 3. This
  *     adds one submit's overhead per batch (a few µs per sort) and needs no timestamps.
  */
@@ -168,22 +171,46 @@ async function gpuTime(reset: (encoder: GPUCommandEncoder) => void, sort: (encod
     return samples.sort((a, b) => a - b)[1];
   }
   if (timingSelect.value === 'off' || !timestamps) return undefined;
-  const querySet = device.createQuerySet({ type: 'timestamp', count: 4 });
-  const resolved = device.createBuffer({ size: 4 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+  const working = timingSelect.value === 'dispatch';
+  // Marker m writes its end at 2m + 1 (and, when working, its beginning at 2m); a batch runs from
+  // marker 2b's end to marker 2b + 1's beginning, or its end for empty markers (nothing runs in between).
+  const querySet = device.createQuerySet({ type: 'timestamp', count: 8 });
+  const resolved = device.createBuffer({ size: 8 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
   const encoder = device.createCommandEncoder();
-  const mark = (index: number) => encoder.beginComputePass({ timestampWrites: { querySet, endOfPassWriteIndex: index } }).end();
+  const mark = (m: number) => {
+    const pass = encoder.beginComputePass({
+      timestampWrites: { querySet, endOfPassWriteIndex: 2 * m + 1, ...(working ? { beginningOfPassWriteIndex: 2 * m } : {}) },
+    });
+    if (working) {
+      marker ??= markerPipeline();
+      pass.setPipeline(marker.pipeline);
+      pass.setBindGroup(0, marker.bindGroup);
+      pass.dispatchWorkgroups(1);
+    }
+    pass.end();
+  };
   mark(0);
   for (let r = 0; r < GPU_REPEATS; r++) both(encoder);
   mark(1);
   mark(2);
   for (let r = 0; r < GPU_REPEATS; r++) reset(encoder);
   mark(3);
-  encoder.resolveQuerySet(querySet, 0, 4, resolved, 0);
+  encoder.resolveQuerySet(querySet, 0, 8, resolved, 0);
   device.queue.submit([encoder.finish()]);
-  const times = new BigUint64Array(await download(resolved, 4 * 8));
+  const t = new BigUint64Array(await download(resolved, 8 * 8));
   querySet.destroy();
   resolved.destroy();
-  return Number(times[1] - times[0] - (times[3] - times[2])) / GPU_REPEATS / 1e6;
+  const span = (b: number) => t[working ? 4 * b + 2 : 4 * b + 3] - t[4 * b + 1];
+  return Number(span(0) - span(1)) / GPU_REPEATS / 1e6;
+}
+
+let marker: { pipeline: GPUComputePipeline; bindGroup: GPUBindGroup } | undefined;
+/** One thread bumping a counter: the smallest dispatch a marker pass can run. */
+function markerPipeline() {
+  const code = '@group(0) @binding(0) var<storage, read_write> sink: array<u32>;\n@compute @workgroup_size(1) fn main() { sink[0] += 1u; }';
+  const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
+  const sink = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
+  return { pipeline, bindGroup: device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: sink } }] }) };
 }
 
 /** Sorted keys, and values that are each key's original index: a stable sort keeps equal keys in index order. */
@@ -355,6 +382,8 @@ const GPU_TIMING: Record<string, string> = {
   submit: `gpu ms (per sort, sort alone, from the wall clock of submitting a batch of ${GPU_REPEATS} in one command ` +
     "buffer until the queue is done, so it includes the browser's cost of processing the commands, which grows with " +
     'the number of dispatches; three CountingSort from its own timestamps)',
+  dispatch: `gpu ms (per sort, sort alone, from timestamps around a batch of ${GPU_REPEATS} in one command buffer, ` +
+    'written by marker passes that each run one tiny dispatch; three CountingSort from its own timestamps)',
   off: 'gpu ms off',
 };
 

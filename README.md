@@ -25,10 +25,10 @@ WebGPU doesn't promise that one workgroup keeps running while another waits on i
 - **Tile ids in start order.** Each workgroup takes its tile id from an atomic counter when it starts, so it only waits on tiles that a running workgroup owns.
 - **The fallback.** After a bounded number of fruitless looks at a tile (the spin limit), the waiting workgroup counts that tile's digits from its keys and publishes them itself. Nothing waits forever.
 
-Subgroups are an optional WebGPU feature, so they aren't used. Threads with the same digit find each other through per-digit bitmasks in workgroup memory instead.
+Subgroups are an optional WebGPU feature. v3 ranks with subgroup ballots when the device has subgroups of 32 lanes or more; otherwise, as in v1 and v2, threads with the same digit find each other through per-digit bitmasks in workgroup memory.
 
 ```ts
-import { OneSweep } from './src/onesweep-v3.ts';
+import { OneSweep } from 'webgpu-radix-onesweep'; // src/index.ts: the current version, v3
 
 const sort = new OneSweep(device, keysBuffer, valuesBuffer, count, { bits: 32, spinLimit: 64 });
 const encoder = device.createCommandEncoder();
@@ -37,6 +37,14 @@ device.queue.submit([encoder.finish()]);
 ```
 
 Both buffers need `STORAGE | COPY_DST` usage. Build one `OneSweep` per buffer pair and count. Its kernels are generated for that count.
+
+The package isn't on npm. Another project installs it from git, pinned to a commit, and compiles the TypeScript itself (Vite does):
+
+```json
+"webgpu-radix-onesweep": "github:elx3020/webgpu-radix-onesweep#<commit>"
+```
+
+It has no runtime dependencies; three.js and webgpu-radix-sort are only for the benchmark.
 
 ## Benchmark
 
@@ -63,6 +71,7 @@ Open the page in a browser with WebGPU and press **Run**, or open `/?run` to sta
 
 **GPU time** picks how the GPU column is measured. Each option times a batch of 100 sorts in one command buffer, minus 100 reset copies:
 - **timestamps** (default): timestamp markers around each batch. Coarse browser timestamps divide out over the batch. This loses the device on the iPad (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)).
+- **timestamps on a dispatch (WebKit test)**: the same markers, but each one runs one tiny dispatch and writes timestamps at its beginning and end, as three does. On NVIDIA it agrees with plain timestamps within the noise (4M u32 keys: 0.879 against 0.883 ms). Not yet run on the iPad.
 - **wall clock of one submit**: from submitting the batch until the queue is done. It needs no timestamps, but it includes the browser's work processing the commands, which inflates sorts with many dispatches.
 - **off**.
 
@@ -201,16 +210,15 @@ What the runs establish:
 - **The markers alone are fine.** The reset-copy column's batch, markers around copies with no compute work, survived.
 - **three's timestamps work.** three writes begin and end timestamps on passes that do work. The page's markers are empty compute passes that write only an end timestamp.
 
-What isn't known is which of those differences Metal rejects. WebKit doesn't pass Metal's error to the page. A likely fix, untested: give each marker pass one tiny dispatch and write both begin and end timestamps, as three does. Until then, use "wall clock of one submit" on the iPad.
+What isn't known is which of those differences Metal rejects. WebKit doesn't pass Metal's error to the page. A likely fix: give each marker pass one tiny dispatch and write both begin and end timestamps, as three does. The page offers it as **timestamps on a dispatch (WebKit test)**; it hasn't been run on the iPad yet. Until it has, use "wall clock of one submit" there.
 
 ## Next
 
 - **Tile size per device:** add a keys-per-thread control to the page, sweep it on the iPad, and pick the thresholds by device (or by whether subgroups are present).
 - **Look-back per device:** keep the per-thread look-back where it wins (NVIDIA) and v2's lockstep look-back where it doesn't (the iPad at 1M keys). First find out why it loses on Apple.
 - **A parallel counting sort for grid keys,** measured on both devices against v3.
-- **Fix the timestamp markers on WebKit,** then run webgpu-radix-sort on the iPad.
+- **Run "timestamps on a dispatch" on the iPad.** If it works, make it the default and run webgpu-radix-sort there.
 - **Skip the subgroup scan in the one-workgroup sort,** where it costs a few µs on NVIDIA.
-- **Measure on an ARM GPU (Pixel 8).** It may offer subgroups narrower than 32 lanes, in which case v3 falls back to bitmask ranking.
 
 ## References
 
