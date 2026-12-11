@@ -17,7 +17,7 @@
  * - The tile size grows with the key count (256 to 3072 keys), and at most 512 keys are sorted by
  *   one workgroup in one dispatch. No buffer is cleared: each sort leaves its state zeroed for the next.
  *
- * The README has the measurements behind each of these choices.
+ * benchmarks.md has the measurements behind each of these choices.
  */
 
 const WG = 256;
