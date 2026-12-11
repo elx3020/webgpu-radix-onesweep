@@ -1,21 +1,23 @@
 /**
- * OneSweep v2: v1 (./onesweep-v1.ts) plus the low-cost proposals from the analysis, each measured
- * against v1 on one NVIDIA Blackwell GPU in Chrome 158 (GPU time, batch-timed):
- *   - Tile size from the input size (proposal 4): the big win below ~200k keys. At 2k-16k keys,
- *     256-key tiles keep 8-64 workgroups busy instead of 1-8 (2k u32 keys: 0.085 -> 0.029 ms).
- *   - Inputs of at most 512 keys are sorted by one workgroup in one dispatch, every pass in
- *     workgroup memory (proposal 5). Up to 3x faster there; above 512 keys it loses to small
- *     tiles, because one workgroup runs every ranking round in series.
- *   - No buffer clears (proposal 7): the histogram kernel zeroes its tile's status words, and the
- *     scan zeroes the histogram and the tile tickets once it has read them, ready for the next sort.
- *     A new buffer starts zeroed, which covers the first sort. About 5% at 1M-4M keys.
- *   - Each tile counts its digits and publishes them right after loading its keys, before ranking
- *     (proposal 1). No measurable speed change on NVIDIA, but with a spin limit of 0 the fallback
- *     ran 0 times per pass at 1M keys instead of ~170: tiles rarely find a predecessor unpublished,
- *     which is what should matter where the scheduler is less fair (Apple, ARM).
- *   - Per-key loops are unrolled in the generated WGSL (proposal 6): no change for the sweep (the
- *     compiler already unrolls it), ~8% for the one-workgroup sort.
- * Counting first also lets ranking produce each key's final position in the tile directly.
+ * OneSweep radix sort (Adinets & Merrill 2022) for WebGPU, made portable with Decoupled Fallback
+ * (Smith, Levien & Owens). Sorts u32 keys with u32 values in place, stably, 8 bits a pass, and
+ * records into the caller's command encoder.
+ *
+ * - One read of the keys counts the digits of every pass; one workgroup scans those counts.
+ * - One dispatch per pass. Each workgroup takes a tile from an atomic ticket, counts its digits and
+ *   publishes them at once, ranks its keys, and looks back over earlier tiles for each digit's
+ *   global offset. Each thread walks back for its own digit with plain loads; the workgroup meets
+ *   only to vote, when a thread has spun past the spin limit, on which stalled tile to count itself
+ *   (the fallback, which keeps GPUs without forward-progress guarantees from hanging). Then it sorts
+ *   the tile in workgroup memory and writes it out coalesced.
+ * - Ranking uses subgroup ballots where the device has subgroups of 32 lanes or more: nine ballots
+ *   per key find the lanes holding the same digit (8 digit bits plus "past the end"), and one lane
+ *   per digit adds the subgroup's count to a per-subgroup counter. Elsewhere it uses per-digit
+ *   bitmasks in workgroup memory, a warp "match" emulation that needs only core WebGPU.
+ * - The tile size grows with the key count (256 to 3072 keys), and at most 512 keys are sorted by
+ *   one workgroup in one dispatch. No buffer is cleared: each sort leaves its state zeroed for the next.
+ *
+ * The README has the measurements behind each of these choices.
  */
 
 const WG = 256;
@@ -33,9 +35,11 @@ export interface Options {
   keysPerThread?: number;
 }
 
-// ponytail: thresholds from a sweep over 1-16 keys per thread on one NVIDIA GPU; re-sweep on phones.
-const keysPerThreadFor = (count: number) =>
-  count <= 16_384 ? 1 : count <= 32_768 ? 2 : count <= 196_608 ? 4 : count <= 1 << 21 ? 8 : 12;
+// ponytail: thresholds from sweeps over 1-12 keys per thread on one NVIDIA GPU, for each ranking; re-sweep on phones.
+// Subgroup ranking makes a key's ranking cheaper, so bigger tiles win sooner.
+const keysPerThreadFor = (count: number, subgroups: boolean) => subgroups
+  ? (count <= 8_192 ? 1 : count <= 32_768 ? 2 : count <= 98_304 ? 4 : count <= 393_216 ? 8 : 12)
+  : (count <= 16_384 ? 1 : count <= 32_768 ? 2 : count <= 196_608 ? 4 : count <= 1 << 21 ? 8 : 12);
 
 /** `body` once per key slot r of a thread, unrolled, so per-thread arrays are indexed by constants. */
 type PerKey = (body: (r: string) => string) => string;
@@ -50,7 +54,14 @@ struct Params { count: u32, shift: u32, passIndex: u32, tiles: u32, spinLimit: u
 const shared = (kpt: number) => /* wgsl */ `
 const WG = ${WG}u;
 const TILE = ${WG * kpt}u;
+const KPT = ${kpt}u;
 const NONE = 256u; // the digit of a slot past the end of the keys
+fn firstLane(m: vec4<u32>) -> u32 {
+  if (m.x != 0u) { return firstTrailingBit(m.x); }
+  if (m.y != 0u) { return 32u + firstTrailingBit(m.y); }
+  if (m.z != 0u) { return 64u + firstTrailingBit(m.z); }
+  return 96u + firstTrailingBit(m.w);
+}
 // First 256 digits x 8 words of "which threads hold this digit", then the tile in sorted order.
 var<workgroup> scratch: array<atomic<u32>, ${Math.max(WG * kpt, 2048)}>;
 // The tile's digit counts. The sweep reuses them for the fallback's counts.
@@ -83,7 +94,7 @@ const scan = /* wgsl */ `
  * digit's mask; the bits below its own count the earlier keys with that digit in this round.
  * ranks[r] ends as the key's position in the tile sorted by digit.
  */
-const rank = (each: PerKey) => /* wgsl */ `
+const rankByMasks = (each: PerKey) => /* wgsl */ `
   let word = t >> 5u;
   let bit = 1u << (t & 31u);
   ${each((r) => `
@@ -106,6 +117,56 @@ const rank = (each: PerKey) => /* wgsl */ `
       if (before + 1u == total) { running[d] += total; } // the round's last key with this digit
     }
     workgroupBarrier();`)}`;
+
+/**
+ * The same ranking with subgroup ballots. Subgroup w counts its keys per digit in scratch[w * 256 + d]
+ * (a lane per digit adds, so rounds need no barriers), then a scan over subgroups per digit turns
+ * those counts into each subgroup's offset within the digit.
+ */
+const rankBySubgroup = (each: PerKey) => /* wgsl */ `
+  var lanesBelow = vec4<u32>(0u);
+  for (var c = 0u; c < 4u; c++) {
+    if (lane >= c * 32u + 32u) { lanesBelow[c] = 0xFFFFFFFFu; } else if (lane > c * 32u) { lanesBelow[c] = (1u << (lane - c * 32u)) - 1u; }
+  }
+  ${each((r) => `
+    let d = digits[${r}];
+    var peers = subgroupBallot(true);
+    for (var b = 0u; b < 9u; b++) {
+      let one = ((d >> b) & 1u) == 1u;
+      let vote = subgroupBallot(one);
+      peers &= select(~vote, vote, one);
+    }
+    let below = peers & lanesBelow;
+    let within = countOneBits(below.x) + countOneBits(below.y) + countOneBits(below.z) + countOneBits(below.w);
+    var before = 0u;
+    if (d != NONE && within == 0u) {
+      before = atomicAdd(&scratch[warp * 256u + d], countOneBits(peers.x) + countOneBits(peers.y) + countOneBits(peers.z) + countOneBits(peers.w));
+    }
+    ranks[${r}] = subgroupShuffle(before, firstLane(peers)) + within;`)}
+  workgroupBarrier();
+  var sum = 0u;
+  for (var w = 0u; w < WG / sg; w++) {
+    let c = atomicLoad(&scratch[w * 256u + t]);
+    atomicStore(&scratch[w * 256u + t], sum);
+    sum += c;
+  }
+  workgroupBarrier();
+  ${each((r) => `if (digits[${r}] != NONE) { ranks[${r}] += digitStart[digits[${r}]] + atomicLoad(&scratch[warp * 256u + digits[${r}]]); }`)}
+  workgroupBarrier();`;
+
+const rank = (each: PerKey, sg: boolean) => (sg ? rankBySubgroup(each) : rankByMasks(each));
+/** WGSL to enable subgroups, the builtins main needs for them, and where key slot r of a thread is in the tile. */
+const enable = (sg: boolean) => (sg ? 'enable subgroups;\nvar<workgroup> warpTicket: atomic<u32>;\n' : '');
+const lanes = (sg: boolean) => (sg ? ', @builtin(subgroup_size) sg: u32, @builtin(subgroup_invocation_id) lane: u32' : '');
+// Each subgroup takes its index from a ticket, because WGSL doesn't say which invocations form a
+// subgroup. Its keys are then one contiguous run of the tile, in the order its index gives.
+// ponytail: assumes full subgroups (256 / sg of them), which holds when sg divides 256, as every power of two up to 128 does.
+const warpBase = (sg: boolean) => (sg ? `var ticketed = 0u;
+  if (subgroupElect()) { ticketed = atomicAdd(&warpTicket, 1u); }
+  let warp = subgroupBroadcastFirst(ticketed);
+  let warpBase = warp * sg * KPT;
+  ` : '');
+const at = (sg: boolean) => (r: string) => (sg ? `(warpBase + ${r} * sg + lane)` : `(${r} * WG + t)`);
 
 const perThread = (kpt: number) => /* wgsl */ `
   var keys: array<u32, ${kpt}>;
@@ -167,7 +228,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }`;
 
 /** One digit pass. Thread t owns digit t in the look-back. */
-const sweepShader = (kpt: number, each: PerKey) => params + shared(kpt) + /* wgsl */ `
+const sweepShader = (kpt: number, each: PerKey, sg: boolean) => enable(sg) + params + shared(kpt) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> keysIn: array<u32>;
 @group(0) @binding(2) var<storage, read> valuesIn: array<u32>;
 @group(0) @binding(3) var<storage, read_write> keysOut: array<u32>;
@@ -185,76 +246,72 @@ const FLAGS = 0xC0000000u;
 const VALUE = 0x3FFFFFFFu;
 
 var<workgroup> ticket: u32;
-var<workgroup> stallCount: atomic<u32>;
-var<workgroup> pendingCount: atomic<u32>;
-var<workgroup> stallsSeen: u32;
-var<workgroup> pendingSeen: u32;
+// The look-back's vote: the highest j among threads stuck on tile j - 1 (0: nobody is stuck).
+var<workgroup> stuckOn: atomic<u32>;
+var<workgroup> stuckSeen: u32;
 
 fn digitOf(key: u32) -> u32 { return (key >> params.shift) & 255u; }
 fn slot(tile: u32, digit: u32) -> u32 { return (params.passIndex * params.tiles + tile) * 256u + digit; }
 
 @compute @workgroup_size(${WG})
-fn main(@builtin(local_invocation_index) t: u32) {
-  if (t == 0u) { ticket = atomicAdd(&counters[params.passIndex], 1u); }
+fn main(@builtin(local_invocation_index) t: u32${lanes(sg)}) {
+  ${warpBase(sg)}if (t == 0u) { ticket = atomicAdd(&counters[params.passIndex], 1u); }
   let tile = workgroupUniformLoad(&ticket);
   let base = tile * TILE;
 
   // Key r of thread t is element base + r * WG + t: reads are coalesced, and (r, t) order is input order.
   ${perThread(kpt)}
   ${each((r) => `
-    let i = base + ${r} * WG + t;
+    let i = base + ${at(sg)(r)};
     digits[${r}] = NONE;
     if (i < params.count) { keys[${r}] = keysIn[i]; vals[${r}] = valuesIn[i]; digits[${r}] = digitOf(keys[${r}]); }`)}
   ${countDigits(each)}
   atomicMax(&status[slot(tile, t)], select(AGGREGATE, INCLUSIVE, tile == 0u) | own);
   ${scan}
-  ${rank(each)}
+  ${rank(each, sg)}
 
-  // Decoupled look-back with fallback, all threads in step over tiles j - 1, j - 2, ...
+  // Decoupled look-back with fallback. Each thread walks back over tiles j - 1, j - 2, ... for its
+  // own digit, alone and without barriers, until it reaches an inclusive count or spins on an
+  // unpublished tile past the spin limit. Then the workgroup votes on the highest stalled tile,
+  // counts that tile's digits from its keys, and publishes them. atomicMax never lowers a flag, and
+  // every party computes the same counts for a tile.
   var prefix = 0u;
   var done = tile == 0u;
   var j = tile;
-  var spins = 0u;
   loop {
-    if (!done) { atomicAdd(&pendingCount, 1u); }
-    workgroupBarrier();
-    if (t == 0u) { pendingSeen = atomicExchange(&pendingCount, 0u); }
-    if (workgroupUniformLoad(&pendingSeen) == 0u) { break; }
-
-    var flag = 0u;
-    var value = 0u;
-    if (!done) {
+    var spins = 0u;
+    while (!done && spins <= params.spinLimit) {
       let s = atomicLoad(&status[slot(j - 1u, t)]);
-      flag = s & FLAGS;
-      value = s & VALUE;
-      if (flag == 0u) { atomicAdd(&stallCount, 1u); }
-    }
-    workgroupBarrier();
-    if (t == 0u) { stallsSeen = atomicExchange(&stallCount, 0u); }
-    if (workgroupUniformLoad(&stallsSeen) == 0u) {
-      if (!done) { prefix += value; done = flag == INCLUSIVE; }
+      if ((s & FLAGS) == 0u) {
+        spins += 1u;
+        continue;
+      }
+      prefix += s & VALUE;
+      done = (s & FLAGS) == INCLUSIVE;
       j -= 1u;
       spins = 0u;
-    } else {
-      spins += 1u;
-      if (spins > params.spinLimit) {
-        // Fallback: count tile j - 1's digits from its keys and publish them. atomicMax never
-        // lowers a flag, and every party computes the same counts for a tile.
-        atomicStore(&counts[t], 0u);
-        workgroupBarrier();
-        let other = (j - 1u) * TILE;
-        ${each((r) => `
-          let i = other + ${r} * WG + t;
-          if (i < params.count) { atomicAdd(&counts[digitOf(keysIn[i])], 1u); }`)}
-        workgroupBarrier();
-        let mine = select(AGGREGATE, INCLUSIVE, j == 1u) | atomicLoad(&counts[t]);
-        let now = max(atomicMax(&status[slot(j - 1u, t)], mine), mine);
-        if (!done) { prefix += now & VALUE; done = (now & FLAGS) == INCLUSIVE; }
-        if (t == 0u) { atomicAdd(&counters[params.passes], 1u); }
-        j -= 1u;
-        spins = 0u;
-      }
     }
+    if (!done) { atomicMax(&stuckOn, j); }
+    workgroupBarrier();
+    if (t == 0u) { stuckSeen = atomicExchange(&stuckOn, 0u); }
+    let k = workgroupUniformLoad(&stuckSeen);
+    if (k == 0u) { break; }
+
+    atomicStore(&counts[t], 0u);
+    workgroupBarrier();
+    let other = (k - 1u) * TILE;
+    ${each((r) => `
+      let i = other + ${r} * WG + t;
+      if (i < params.count) { atomicAdd(&counts[digitOf(keysIn[i])], 1u); }`)}
+    workgroupBarrier();
+    let mine = select(AGGREGATE, INCLUSIVE, k == 1u) | atomicLoad(&counts[t]);
+    let now = max(atomicMax(&status[slot(k - 1u, t)], mine), mine);
+    if (!done && j == k) {
+      prefix += now & VALUE;
+      done = (now & FLAGS) == INCLUSIVE;
+      j -= 1u;
+    }
+    if (t == 0u) { atomicAdd(&counters[params.passes], 1u); }
   }
   if (tile != 0u) { atomicMax(&status[slot(tile, t)], INCLUSIVE | (prefix + own)); }
   // Tile position p of digit d goes to running[d] + p (wrapping arithmetic: the sum is in range).
@@ -282,36 +339,36 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }`;
 
 /** The whole sort in one workgroup, for inputs that fit in one tile: keys and values never leave the workgroup between passes. */
-const tinyShader = (kpt: number, count: number, passes: number, each: PerKey) => shared(kpt) + /* wgsl */ `
+const tinyShader = (kpt: number, count: number, passes: number, each: PerKey, sg: boolean) => enable(sg) + shared(kpt) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> keyData: array<u32>;
 @group(0) @binding(1) var<storage, read_write> valueData: array<u32>;
 
 @compute @workgroup_size(${WG})
-fn main(@builtin(local_invocation_index) t: u32) {
-  ${perThread(kpt)}
+fn main(@builtin(local_invocation_index) t: u32${lanes(sg)}) {
+  ${warpBase(sg)}${perThread(kpt)}
   ${each((r) => `
-    let i = ${r} * WG + t;
+    let i = ${at(sg)(r)};
     if (i < ${count}u) { keys[${r}] = keyData[i]; vals[${r}] = valueData[i]; }`)}
   for (var digitPass = 0u; digitPass < ${passes}u; digitPass++) {
-    ${each((r) => `digits[${r}] = select(NONE, (keys[${r}] >> (8u * digitPass)) & 255u, ${r} * WG + t < ${count}u);`)}
+    ${each((r) => `digits[${r}] = select(NONE, (keys[${r}] >> (8u * digitPass)) & 255u, ${at(sg)(r)} < ${count}u);`)}
     ${countDigits(each)}
     atomicStore(&counts[t], 0u); // for the next pass; nobody else reads slot t now
     ${scan}
-    ${rank(each)}
+    ${rank(each, sg)}
     running[t] = 0u;
     // Into sorted order, through workgroup memory: (r, t) order stays input order for the next pass.
     ${each((r) => `if (digits[${r}] != NONE) { atomicStore(&scratch[ranks[${r}]], keys[${r}]); }`)}
     workgroupBarrier();
-    ${each((r) => `if (${r} * WG + t < ${count}u) { keys[${r}] = atomicLoad(&scratch[${r} * WG + t]); }`)}
+    ${each((r) => `if (${at(sg)(r)} < ${count}u) { keys[${r}] = atomicLoad(&scratch[${at(sg)(r)}]); }`)}
     workgroupBarrier();
     ${each((r) => `if (digits[${r}] != NONE) { atomicStore(&scratch[ranks[${r}]], vals[${r}]); }`)}
     workgroupBarrier();
-    ${each((r) => `if (${r} * WG + t < ${count}u) { vals[${r}] = atomicLoad(&scratch[${r} * WG + t]); }`)}
+    ${each((r) => `if (${at(sg)(r)} < ${count}u) { vals[${r}] = atomicLoad(&scratch[${at(sg)(r)}]); }`)}
     workgroupBarrier();
     for (var w = t; w < 2048u; w += WG) { atomicStore(&scratch[w], 0u); } // the ranking masks start empty
   }
   ${each((r) => `
-    let i = ${r} * WG + t;
+    let i = ${at(sg)(r)};
     if (i < ${count}u) { keyData[i] = keys[${r}]; valueData[i] = vals[${r}]; }`)}
 }`;
 
@@ -319,6 +376,8 @@ export class OneSweep {
   readonly passes: number;
   readonly tiles: number;
   readonly keysPerThread: number;
+  /** Ranks with subgroup ballots (the device has subgroups of 32 lanes or more). */
+  readonly subgroups: boolean;
   /** Sorts encoded so far; the fallback count is over all of them. */
   runs = 0;
   private buffers: GPUBuffer[] = [];
@@ -332,6 +391,9 @@ export class OneSweep {
   constructor(private device: GPUDevice, private keys: GPUBuffer, private values: GPUBuffer, private count: number,
               { bits = 32, spinLimit = 64, keysPerThread }: Options = {}) {
     this.passes = Math.ceil(bits / 8);
+    const info = (device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number } }).adapterInfo;
+    // At least 32 lanes, so the per-subgroup digit counters (256 / lanes x 256) fit in the 2048-word mask area.
+    this.subgroups = device.features.has('subgroups') && (info?.subgroupMinSize ?? 0) >= 32;
     const pipeline = (code: string) => device.createComputePipeline({
       layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' },
     });
@@ -343,12 +405,12 @@ export class OneSweep {
     if (keysPerThread === undefined && count <= ONE_WORKGROUP_MAX) {
       this.keysPerThread = Math.max(1, Math.ceil(count / WG));
       this.tiles = 1;
-      const sort = pipeline(tinyShader(this.keysPerThread, count, this.passes, perKey(this.keysPerThread)));
+      const sort = pipeline(tinyShader(this.keysPerThread, count, this.passes, perKey(this.keysPerThread), this.subgroups));
       this.steps = [{ pipeline: sort, group: group(sort, [keys, values]), groups: 1 }];
       return;
     }
 
-    this.keysPerThread = keysPerThread ?? keysPerThreadFor(count);
+    this.keysPerThread = keysPerThread ?? keysPerThreadFor(count, this.subgroups);
     this.tiles = Math.ceil(count / (WG * this.keysPerThread));
     if (this.tiles > device.limits.maxComputeWorkgroupsPerDimension) throw new Error('OneSweep: too many tiles for one dispatch row; use more keys per thread');
 
@@ -371,7 +433,7 @@ export class OneSweep {
     const each = perKey(this.keysPerThread);
     const histogram = pipeline(histogramShader(this.keysPerThread, this.passes, each));
     const scanning = pipeline(scanShader(this.passes));
-    const sweep = pipeline(sweepShader(this.keysPerThread, each));
+    const sweep = pipeline(sweepShader(this.keysPerThread, each, this.subgroups));
     this.steps = [
       { pipeline: histogram, group: group(histogram, [this.uniforms[0], keys, hist, status]), groups: this.tiles },
       { pipeline: scanning, group: group(scanning, [hist, offsets, this.counters]), groups: 1 },

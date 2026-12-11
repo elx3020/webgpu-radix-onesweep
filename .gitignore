@@ -7,6 +7,9 @@ dist/
 docs/
 CLAUDE.md
 .playwright-mcp/
+.claude/worktrees/
+# Earlier and candidate sort versions, compared against src/onesweep.ts by the benchmark
+lab/
 
 .env
 .env.*

@@ -6,7 +6,7 @@
   "description": "WebGPU radix sort with one sweep",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/onesweep.ts"
   },
   "scripts": {
     "dev": "vite",
