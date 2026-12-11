@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>GPU sort benchmark (spike)</title>
+    <title>WebGPU sort benchmark</title>
     <style>
       body { margin: 0; padding: 16px 20px; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
       h1 { font-size: 18px; margin: 0 0 4px; }
@@ -14,8 +14,8 @@
     </style>
   </head>
   <body>
-    <h1>GPU sort benchmark</h1>
-    <p>Spike, throwaway. three.js CountingSort against webgpu-radix-sort against our OneSweep with Decoupled Fallback, on one WebGPU device. Every result is read back and checked. The table below is Markdown: copy it back into the conversation.</p>
+    <h1>WebGPU sort benchmark</h1>
+    <p>three.js CountingSort against webgpu-radix-sort against our OneSweep with Decoupled Fallback, on one WebGPU device. Every result is read back and checked. The table below is Markdown: copy it back into the conversation.</p>
     <p>
       <label>OneSweep spin limit <input id="spin" type="number" min="0" max="4096" value="64" /></label>
       <button id="run" disabled>Run</button>
