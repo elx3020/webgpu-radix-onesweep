@@ -47,6 +47,7 @@ const TIMEOUT_MS = 30_000;
 const out = document.getElementById('out')!;
 const button = document.getElementById('run') as HTMLButtonElement;
 const spinInput = document.getElementById('spin') as HTMLInputElement;
+const timingSelect = document.getElementById('timing') as HTMLSelectElement;
 const picker = document.getElementById('methods')!;
 /** GPU errors since the last cell, appended to that cell. */
 const errors: string[] = [];
@@ -140,21 +141,38 @@ function pristine(keys: Uint32Array) {
 }
 
 /**
- * GPU milliseconds per `sort`: GPU_REPEATS of (reset, sort) between two markers, minus GPU_REPEATS
- * resets between two more. Each marker is an empty pass writing a timestamp at its end, that is
- * once the commands before it are done.
+ * GPU milliseconds per `sort`, GPU_REPEATS of (reset, sort) in one command buffer minus GPU_REPEATS
+ * resets, by the page's GPU time choice:
+ *   - timestamps: an empty marker pass writing a timestamp at its end before and after each batch;
+ *   - submit: wall clock from submitting each batch to the queue finishing it, the median of 3. This
+ *     adds one submit's overhead per batch (a few µs per sort) and needs no timestamps.
  */
 async function gpuTime(reset: (encoder: GPUCommandEncoder) => void, sort: (encoder: GPUCommandEncoder) => void) {
-  if (!timestamps) return undefined;
+  const both = (encoder: GPUCommandEncoder) => {
+    reset(encoder);
+    sort(encoder);
+  };
+  if (timingSelect.value === 'submit') {
+    const batch = async (body: (encoder: GPUCommandEncoder) => void) => {
+      const encoder = device.createCommandEncoder();
+      for (let r = 0; r < GPU_REPEATS; r++) body(encoder);
+      const commands = encoder.finish();
+      const start = performance.now();
+      device.queue.submit([commands]);
+      await device.queue.onSubmittedWorkDone();
+      return performance.now() - start;
+    };
+    const samples: number[] = [];
+    for (let trial = 0; trial < 3; trial++) samples.push((await batch(both) - await batch(reset)) / GPU_REPEATS);
+    return samples.sort((a, b) => a - b)[1];
+  }
+  if (timingSelect.value === 'off' || !timestamps) return undefined;
   const querySet = device.createQuerySet({ type: 'timestamp', count: 4 });
   const resolved = device.createBuffer({ size: 4 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
   const encoder = device.createCommandEncoder();
   const mark = (index: number) => encoder.beginComputePass({ timestampWrites: { querySet, endOfPassWriteIndex: index } }).end();
   mark(0);
-  for (let r = 0; r < GPU_REPEATS; r++) {
-    reset(encoder);
-    sort(encoder);
-  }
+  for (let r = 0; r < GPU_REPEATS; r++) both(encoder);
   mark(1);
   mark(2);
   for (let r = 0; r < GPU_REPEATS; r++) reset(encoder);
@@ -241,7 +259,7 @@ const methods: Method[] = [
           sort.compute(renderer);
         },
         async gpuMs() {
-          if (!timestamps) return undefined;
+          if (!timestamps || timingSelect.value === 'off') return undefined; // three's own timestamps in either other mode
           await device.queue.onSubmittedWorkDone();
           await renderer.resolveTimestampsAsync(TimestampQuery.COMPUTE); // drop what came before
           for (let r = 0; r < GPU_REPEATS; r++) sort.compute(renderer);
@@ -328,15 +346,24 @@ function randomKeys(n: number, bits: number): Uint32Array {
   });
 }
 
+const GPU_TIMING: Record<string, string> = {
+  timestamps: `gpu ms (per sort, sort alone, from timestamps around a batch of ${GPU_REPEATS} in one command buffer; ` +
+    'three CountingSort from its own timestamps)',
+  submit: `gpu ms (per sort, sort alone, from the wall clock of submitting a batch of ${GPU_REPEATS} in one command ` +
+    "buffer until the queue is done, so it includes the browser's cost of processing the commands, which grows with " +
+    'the number of dispatches; three CountingSort from its own timestamps)',
+  off: 'gpu ms off',
+};
+
 function describe(): string {
   const info = (device as GPUDevice & { adapterInfo?: GPUAdapterInfo }).adapterInfo;
   const gpu = info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' / ') : 'unknown GPU';
   const features = ['subgroups', 'timestamp-query', 'shader-f16'].filter((f) => device.features.has(f as GPUFeatureName));
   return `GPU: ${gpu}\nUser agent: ${navigator.userAgent}\nDevice features (none used by these sorts except timestamps): ${features.join(', ') || 'none'}\n` +
     `Workgroup storage limit: ${device.limits.maxComputeWorkgroupStorageSize} bytes\n` +
-    'Each cell: wall ms (median per sort, one submit each, incl. the reset copy) / gpu ms (per sort, from timestamps around a batch of ' +
-    `${GPU_REPEATS} in one command buffer, sort alone), then the check. fb: OneSweep fallbacks per digit pass.\n` +
-    (timestamps ? '' : 'No timestamp-query on this device: gpu times are n/a.\n');
+    `Each cell: wall ms (median per sort, one submit each, incl. the reset copy) / ${GPU_TIMING[timingSelect.value]}, ` +
+    'then the check. fb: OneSweep fallbacks per digit pass.\n' +
+    (timestamps ? '' : 'No timestamp-query on this device.\n');
 }
 
 const format = (ms: number | undefined) => (ms === undefined ? 'n/a' : ms.toFixed(3));

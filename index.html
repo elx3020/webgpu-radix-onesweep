@@ -19,6 +19,11 @@
     <p>three.js CountingSort, webgpu-radix-sort, and our OneSweep with Decoupled Fallback (v1 and v2), on one WebGPU device. Every result is read back and checked. Untick a sort to skip it. The output, including the errors and warnings at its end, is Markdown: copy it back into the conversation.</p>
     <p>
       <label>OneSweep spin limit <input id="spin" type="number" min="0" max="4096" value="64" /></label>
+      <label>GPU time <select id="timing">
+        <option value="timestamps">timestamps</option>
+        <option value="submit">wall clock of one submit</option>
+        <option value="off">off</option>
+      </select></label>
       <button id="run" disabled>Run</button>
     </p>
     <p id="methods"></p>
