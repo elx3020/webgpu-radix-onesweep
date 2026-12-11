@@ -68,6 +68,27 @@ Open the page in a browser with WebGPU and press **Run**, or open `/?run` to sta
 
 The output is Markdown: one table per key kind, then every error and warning the page saw (console errors and warnings, GPU errors, device loss). Each cell shows wall ms (median, one submit per sort, including a reset copy of the input) / GPU ms, then the check. A step that takes over 30 s, or a lost device, stops the run and names the step.
 
+## Summary
+
+Two devices so far, an NVIDIA Blackwell (Chrome 158, Windows) and an iPad (Chrome 158 for iOS, which is WebKit on Metal). Every sort on both was checked.
+
+| | NVIDIA Blackwell | iPad |
+|---|---|---|
+| Fastest OneSweep | v3, at every size from 2k keys up | v2 at 1M keys; v2 and v3 within a few percent elsewhere; v1 at 16k |
+| 4M u32 keys, best OneSweep | 0.90 ms (v3) | 14.1 ms (v3) |
+| against webgpu-radix-sort | 4.4x faster | not measured (its timestamps run lost the device) |
+| 4M grid keys, three `CountingSort` against best OneSweep | OneSweep 3.4x faster | CountingSort 2x faster |
+| Subgroups | yes: v3 ranks with ballots | no: v3 falls back to v2's ranking |
+| Fallbacks at the default spin limit | none (v1, v2, v3) | v1 up to ~10 per pass; v2 and v3 none |
+
+What the work so far has shown:
+1. **Ranking is the main cost.** Subgroup ballots halved OneSweep's time on NVIDIA. The iPad's WebGPU has no subgroups, so it stays on bitmask ranking, and v3 gains little there.
+2. **The tile size has to be chosen per device.** The thresholds tuned on NVIDIA make v2 and v3 10–20% slower than v1 at 16k keys on the iPad.
+3. **The per-thread look-back depends on the device.** It is about 10% faster on NVIDIA at 2k–131k keys, but 16% slower on the iPad at 1M keys.
+4. **Publishing a tile's counts before ranking removes the fallback's work on Apple.** v1 falls back up to ~10 times per pass at the default spin limit there; v2 and v3 never fall back, even at a spin limit of 0.
+5. **For ≤16-bit grid keys on a bandwidth-poor GPU, a counting sort is the next thing to try.** three's serial one already beats every OneSweep at 4M grid keys on the iPad.
+6. **On WebKit, the benchmark's timestamp markers lose the device** (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)). The iPad is measured by the wall clock of one submit instead.
+
 ## Results
 
 Every result on both devices was checked: sorted, a permutation of the input, and stable for both OneSweep versions.
@@ -110,8 +131,6 @@ Per byte moved, OneSweep is still several times slower than a plain copy, so lar
 
 ### iPad (Chrome 158 for iOS, which is WebKit on Metal; iPadOS 27.2.1)
 
-v3 hasn't been run on the iPad yet. Its WebGPU has no subgroups, so v3 there is v2 plus the per-thread look-back. The look-back is the change most likely to fix v2's slowdown at 16k keys, if many barrier-bound look-back steps are its cause.
-
 GPU ms per sort, from the wall clock of one submit (2026-12-11), because timestamps lose the device here (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)). OneSweep records at most 6 dispatches per sort, so that method adds little to it. On the NVIDIA it read about 4% above timestamps for v2 at 4M keys, and a few µs above at small sizes. three's `CountingSort` is still timed by its own timestamps, which work. webgpu-radix-sort was left out; its only iPad run lost the device under timestamps. The browser reports the GPU only as "apple".
 
 | Keys | n | three `CountingSort` | OneSweep v1 | OneSweep v2 |
@@ -147,6 +166,32 @@ Fallbacks per digit pass, averaged over every sort the page ran:
 - **Speed:** the iPad is 6–10x slower than the Blackwell from 2k keys up, for v2. The timing methods differ between the two devices, which matters by a few percent for OneSweep.
 - **Overhead:** a submit is cheap on the iPad. The reset copy alone took 0.03 ms of wall clock, so wall and GPU times are close.
 
+#### v3 on the iPad (second iPad run)
+
+The iPad has no subgroups, so v3 there is v2 plus the per-thread look-back. GPU ms per sort from the wall clock of one submit, all three versions from the same run:
+
+| Keys | n | OneSweep v1 | OneSweep v2 | OneSweep v3 | v3 against v2 |
+|---|---|---|---|---|---|
+| 14-bit grid | 256 | 0.160 | **0.060** | **0.060** | same |
+| 14-bit grid | 2k | 0.190 | **0.120** | **0.120** | same |
+| 14-bit grid | 16k | **0.210** | 0.260 | 0.250 | −4% |
+| 14-bit grid | 131k | 0.470 | **0.450** | 0.480 | +7% |
+| 14-bit grid | 1M | 2.150 | **1.540** | 1.780 | **+16%** |
+| 14-bit grid | 4M | 7.610 | 7.290 | **7.240** | −1% |
+| u32 | 256 | 0.270 | **0.080** | **0.080** | same |
+| u32 | 2k | 0.320 | **0.190** | **0.190** | same |
+| u32 | 16k | **0.340** | 0.390 | 0.370 | −5% |
+| u32 | 131k | 0.760 | **0.720** | 0.730 | +1% |
+| u32 | 1M | 4.090 | **2.910** | 3.380 | **+16%** |
+| u32 | 4M | 14.990 | 14.640 | **14.080** | −4% |
+
+- **The iPad's numbers are reproducible.** v1 and v2 came out within about 2% of the first iPad run (v2 at 1M grid keys 1.54 ms both times, v1 at 4M grid keys 7.62 and 7.61 ms). Differences above about 5% are real.
+- **The per-thread look-back is a net loss on the iPad at 1M keys:** 16% slower on both key kinds. It is 1–4% faster at 4M keys and within the noise at 131k and below. Up to 2k keys v2 and v3 run the same code (the one-workgroup sort, or a single short look-back), so they tie.
+- **It did not fix the 16k slowdown.** v3 is still 10–20% slower than v1 there. That points at the tile size rather than the look-back: v2 and v3 use 256-key tiles at 16k keys, from the NVIDIA sweep, where v1 used 2048-key tiles.
+- **Why the look-back is slower on Apple is not measured.** One hypothesis: in v3 each SIMD group stays in its walk loop until its slowest lane finishes, and threads spin with tight loads on status words not yet published, which may compete with the tiles they are waiting on. v2's threads wait at barriers instead.
+- **Fallbacks:** as before, v1 falls back at the default spin limit (up to 9.7 per pass at 4M keys) and v2 and v3 never do.
+- **three's `CountingSort` still beats every OneSweep at 4M grid keys** (3.6 against 7.2 ms).
+
 ## Known issue: GPU timestamps lose the device on the iPad
 
 With **GPU time** set to timestamps, every sort the page times itself (webgpu-radix-sort, OneSweep v1 and v2) loses the WebGPU device in its GPU-time step. Each had already sorted correctly in its wall-time step. The device-lost reason is "unknown", with no message. Before the page had timeouts, the run then hung, presumably on a wait that the lost device never resolved.
@@ -160,11 +205,12 @@ What isn't known is which of those differences Metal rejects. WebKit doesn't pas
 
 ## Next
 
-- Run v3 on the iPad (GPU time: wall clock of one submit), and sweep the tile size there.
-- Fix the timestamp markers on WebKit, then run webgpu-radix-sort on the iPad.
-- For grid keys, try a parallel counting sort: three's serial one already beats OneSweep at 4M keys on the iPad.
-- Skip the subgroup scan in the one-workgroup sort, where it costs a few µs.
-- Measure on an ARM GPU (Pixel 8), which may offer subgroups narrower than 32 lanes; v3 then falls back to bitmask ranking.
+- **Tile size per device:** add a keys-per-thread control to the page, sweep it on the iPad, and pick the thresholds by device (or by whether subgroups are present).
+- **Look-back per device:** keep the per-thread look-back where it wins (NVIDIA) and v2's lockstep look-back where it doesn't (the iPad at 1M keys). First find out why it loses on Apple.
+- **A parallel counting sort for grid keys,** measured on both devices against v3.
+- **Fix the timestamp markers on WebKit,** then run webgpu-radix-sort on the iPad.
+- **Skip the subgroup scan in the one-workgroup sort,** where it costs a few µs on NVIDIA.
+- **Measure on an ARM GPU (Pixel 8).** It may offer subgroups narrower than 32 lanes, in which case v3 falls back to bitmask ranking.
 
 ## References
 
