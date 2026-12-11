@@ -19,8 +19,11 @@ export interface Stepper {
   /** What `advance` counts. */
   readonly unitName: 'tile' | 'pass';
   /** Resets the values and starts a sort. */
-  begin(): void;
-  /** Runs up to `units` more tiles (or passes) of the sort, never past the end of a pass unless `units` is Infinity. */
+  begin(): Progress;
+  /**
+   * Runs up to `units` more tiles (or passes) of the sort. Unless `units` is Infinity it stops at the
+   * end of a pass, which stays in view until the next call starts the next pass.
+   */
   advance(units: number): Progress;
   /** The buffers to draw now. */
   view(): View;
@@ -53,6 +56,9 @@ export function oneSweepStepper(data: Data, options: { spinLimit: number; keysPe
   const { passes, tiles } = sort;
   let started = false, pass = 0, tile = 0, before = Promise.resolve(0);
   const done = () => pass === passes;
+  const progress = (): Progress => done()
+    ? { pass: passes - 1, passes, unit: tiles, units: tiles, done: true }
+    : { pass, passes, unit: tile, units: tiles, done: false };
   const dispatch = (compute: GPUComputePassEncoder, step: (typeof steps)[number], groups: number) => {
     compute.setPipeline(step.pipeline);
     compute.setBindGroup(0, step.group);
@@ -73,10 +79,16 @@ export function oneSweepStepper(data: Data, options: { spinLimit: number; keysPe
       compute.end();
       encoder.copyBufferToBuffer(unwritten, 0, output(0).values, 0, n * 4);
       device.queue.submit([encoder.finish()]);
+      return progress();
     },
     advance(units) {
       const encoder = device.createCommandEncoder();
       for (let left = units; left > 0 && !done();) {
+        if (tile === tiles) { // the last call ended a pass: start the next
+          pass++;
+          tile = 0;
+          encoder.copyBufferToBuffer(unwritten, 0, output(pass).values, 0, n * 4);
+        }
         const groups = Math.min(left, tiles - tile);
         const compute = encoder.beginComputePass();
         dispatch(compute, steps[2 + pass], groups);
@@ -84,19 +96,16 @@ export function oneSweepStepper(data: Data, options: { spinLimit: number; keysPe
         left -= groups;
         tile += groups;
         if (tile < tiles) continue;
-        pass++;
-        tile = 0;
-        if (!done()) encoder.copyBufferToBuffer(unwritten, 0, output(pass).values, 0, n * 4);
-        else if (passes % 2 === 1) {
-          encoder.copyBufferToBuffer(alt.keys, 0, data.target.keys, 0, n * 4);
-          encoder.copyBufferToBuffer(alt.values, 0, data.target.values, 0, n * 4);
-        }
-        if (units !== Infinity) break;
+        if (pass === passes - 1) {
+          pass = passes;
+          if (passes % 2 === 1) {
+            encoder.copyBufferToBuffer(alt.keys, 0, data.target.keys, 0, n * 4);
+            encoder.copyBufferToBuffer(alt.values, 0, data.target.values, 0, n * 4);
+          }
+        } else if (units !== Infinity) break;
       }
       device.queue.submit([encoder.finish()]);
-      return done()
-        ? { pass: passes - 1, passes, unit: tiles, units: tiles, done: true }
-        : { pass, passes, unit: tile, units: tiles, done: false };
+      return progress();
     },
     view() {
       if (!started || done()) {
@@ -127,6 +136,7 @@ export function radixSortStepper(data: Data): Stepper {
       const encoder = device.createCommandEncoder();
       data.reset(encoder);
       device.queue.submit([encoder.finish()]);
+      return { pass: 0, passes, unit: 0, units: passes, done: false };
     },
     advance(units) {
       const encoder = device.createCommandEncoder();
@@ -181,6 +191,7 @@ export function countingSortStepper(gpu: Gpu, data: Data): Stepper {
     unitName: 'pass',
     begin() {
       done = false;
+      return { pass: 0, passes: 1, unit: 0, units: 1, done };
     },
     advance() {
       sort.compute(gpu.renderer);

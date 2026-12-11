@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isWebKit, makeValues, unitsPerFrame } from './inputs.ts';
+import { isWebKit, makeValues, unitsPerSecond } from './inputs.ts';
 
 test('random values are seeded and masked', () => {
   const a = makeValues(1000, 14, 'random', 1);
@@ -20,10 +20,11 @@ test('patterns', () => {
   assert.ok(new Set(makeValues(1000, 14, 'few distinct', 1)).size <= 16);
 });
 
-test('speed maps to tiles per frame', () => {
-  assert.equal(unitsPerFrame(0, 64), 1);
-  assert.equal(unitsPerFrame(100, 64), Infinity);
-  for (let s = 1; s < 100; s++) assert.ok(unitsPerFrame(s, 64) >= unitsPerFrame(s - 1, 64) && unitsPerFrame(s, 64) <= 64);
+test('speed sets how long a whole sort takes', () => {
+  assert.equal(unitsPerSecond(100, 64), Infinity);
+  assert.equal(unitsPerSecond(0, 64), 64 / 20); // the whole sort in 20 s
+  for (let s = 1; s < 100; s++) assert.ok(unitsPerSecond(s, 64) > unitsPerSecond(s - 1, 64));
+  assert.ok(64 / unitsPerSecond(99, 64) < 0.03); // just below full speed: a frame or two
 });
 
 test('WebKit detection', () => {

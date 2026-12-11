@@ -27,10 +27,14 @@ export function makeValues(n: number, bits: number, pattern: Pattern, seed: numb
   return values;
 }
 
-/** Speed 0–100 to tiles (or passes) per frame: 1 at 0, all at 100, logarithmic in between. */
-export function unitsPerFrame(speed: number, unitsPerPass: number): number {
+/**
+ * Speed 0–100 to tiles (or passes) per second, given how many make up the whole sort: the sort takes
+ * 20 s at 0, about a frame at 99 (logarithmic in between), and runs at once at 100. In time, not
+ * frames, so it plays the same on displays of every refresh rate.
+ */
+export function unitsPerSecond(speed: number, total: number): number {
   if (speed >= 100) return Infinity;
-  return Math.max(1, Math.min(unitsPerPass, Math.round(unitsPerPass ** (speed / 100))));
+  return total / (20 * 0.001 ** (speed / 100));
 }
 
 /** Safari, and every browser on iOS and iPadOS, which all run on WebKit. */

@@ -4,13 +4,99 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>OneSweep: a WebGPU radix sort, live</title>
+    <meta name="description" content="Watch OneSweep, a WebGPU radix sort, put values in order on your own GPU, and compare it with other WebGPU sorts." />
     <style>
-      body { margin: 0; padding: 16px 20px; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
-      #stage { display: block; width: 100%; height: 55vh; background: #0a0a0a; }
+      body { margin: 0; padding: 16px 20px; background: #111; color: #ccc; font: 14px system-ui, sans-serif; }
+      h1 { font-size: 18px; margin: 0 0 4px; color: #eee; }
+      p { margin: 4px 0 12px; color: #999; max-width: 60rem; line-height: 1.4; }
+      a { color: #8ab4ff; }
+      .controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+      select, input, button { font: inherit; color: #ddd; background: #222; border: 1px solid #333; border-radius: 4px; padding: 3px 6px; }
+      input[type=number] { width: 4rem; }
+      input[type=range] { padding: 0; vertical-align: middle; }
+      label { white-space: nowrap; }
+      .os { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; border: 1px solid #3b6df0; border-radius: 4px; padding: 2px 6px; }
+      .os[hidden] { display: none; }
+      .note { color: #888; font-size: 12px; }
+      button { background: #3b6df0; border-color: #3b6df0; color: #fff; font-weight: 600; cursor: pointer; }
+      button.alt { background: #333; border-color: #333; }
+      button:disabled, select:disabled, input:disabled { opacity: 0.5; cursor: default; }
+      #stage { display: block; width: 100%; height: 55vh; background: #0a0a0a; border-radius: 4px; }
+      #status { color: #8ab4ff; margin: 8px 0 4px; min-height: 1.4em; }
+      #strip { display: grid; gap: 2px; }
+      #strip i { height: 8px; background: #2a2a2a; border-radius: 1px; }
+      #strip i.written { background: #3b6df0; }
+      #strip i.latest { background: #e0a030; }
+      .legend i { display: inline-block; width: 10px; height: 8px; border-radius: 1px; margin: 0 3px 0 8px; }
+      #message { color: #f08080; }
+      #message:empty { display: none; }
+      table { border-collapse: collapse; margin: 12px 0; }
+      caption { text-align: left; color: #aaa; padding-bottom: 4px; }
+      th, td { padding: 3px 14px 3px 0; text-align: left; font-variant-numeric: tabular-nums; }
+      th { color: #888; font-weight: normal; border-bottom: 1px solid #333; }
+      footer { color: #777; font-size: 12px; margin-top: 16px; line-height: 1.5; }
     </style>
   </head>
   <body>
+    <h1>OneSweep: a WebGPU radix sort, live</h1>
+    <p>
+      Every column is one value, as tall as the value. Press Sort to watch a sort put them in order on your GPU:
+      each frame is drawn from the sort's own buffers, mid-sort. With more values than columns, each column shows one of them.
+    </p>
+    <div class="controls">
+      <select id="algorithm" title="The sort to run">
+        <option value="onesweep">OneSweep</option>
+        <option value="radix">webgpu-radix-sort</option>
+        <option value="counting">three CountingSort</option>
+      </select>
+      <select id="size" title="How many values">
+        <option value="1024">1,024 values</option>
+        <option value="16384" selected>16,384 values</option>
+        <option value="131072">131,072 values</option>
+        <option value="1048576">1,048,576 values</option>
+        <option value="4194304">4,194,304 values</option>
+      </select>
+      <select id="bits" title="The range of the values. OneSweep sorts 8 bits per pass: 1, 2 or 4 passes">
+        <option value="8">8-bit values</option>
+        <option value="14" selected>14-bit values</option>
+        <option value="32">32-bit values</option>
+      </select>
+      <select id="pattern" title="How the values start">
+        <option value="random">random</option>
+        <option value="nearly sorted">nearly sorted</option>
+        <option value="reversed">reversed</option>
+        <option value="few distinct">few distinct values</option>
+      </select>
+      <select id="colour" title="Height: colour by value. Digit: colour by the bits the current pass sorts on">
+        <option value="height">colour: height</option>
+        <option value="digit">colour: digit</option>
+      </select>
+      <label title="How much of the sort runs each frame. Full runs it at once and times it">slow <input id="speed" type="range" min="0" max="100" value="25" /> full</label>
+      <span id="os" class="os" title="OneSweep only">
+        <select id="tile" title="A tile is 256 threads, each with this many keys">
+          <option value="auto">tile: auto</option>
+          <option value="1">tile: 256 × 1</option>
+          <option value="2">tile: 256 × 2</option>
+          <option value="4">tile: 256 × 4</option>
+          <option value="8">tile: 256 × 8</option>
+          <option value="12">tile: 256 × 12</option>
+        </select>
+        <label title="Rank keys with subgroup ballots. Off: a second GPU device without subgroups, ranking with bitmasks"><input id="subgroups" type="checkbox" checked /> subgroups</label>
+        <span id="subgroups-note" class="note"></span>
+        <label title="Look-back rounds a tile waits on an earlier one before counting that tile's keys itself. 0: at once">spin limit <input id="spin" type="number" min="0" max="256" value="64" /></label>
+      </span>
+      <button id="sort">Sort</button>
+      <button id="shuffle" class="alt">Shuffle</button>
+      <button id="runall" class="alt" title="Every sort in turn on these values, then a table of their times at full speed">Run all</button>
+      <button id="stop" class="alt" hidden>Stop</button>
+    </div>
     <canvas id="stage"></canvas>
+    <p id="status"></p>
+    <div id="strip"></div>
+    <p class="note legend" id="legend"></p>
+    <p id="message" role="alert"></p>
+    <table id="table" hidden></table>
+    <footer id="footer"></footer>
     <script type="module" src="/src/demo/main.ts"></script>
   </body>
 </html>
