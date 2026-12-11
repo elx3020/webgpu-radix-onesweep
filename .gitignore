@@ -5,6 +5,9 @@ node_modules/
 # Docs
 docs/
 
+# Claude Code instructions (local only)
+CLAUDE.md
+
 # Build output
 dist/
 build/
