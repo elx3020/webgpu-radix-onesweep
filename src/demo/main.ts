@@ -3,10 +3,13 @@ import { type Colour, Stage } from './draw.ts';
 import { type Data, download, initGpu, makeData } from './gpu.ts';
 import { makeValues, type Pattern, unitsPerSecond } from './inputs.ts';
 import { countingSortStepper, oneSweepStepper, type Progress, radixSortStepper, type Stepper } from './steppers.ts';
+import { type Timing, timeSort, timingMethod } from './timing.ts';
 
 type Algorithm = 'onesweep' | 'radix' | 'counting';
 interface SortOptions { spinLimit?: number; keysPerThread?: number; subgroups?: boolean }
-type AnyStepper = Stepper & { sort?: { subgroups: boolean } };
+type AnyStepper = Stepper & { sort?: { subgroups: boolean; keysPerThread: number } };
+const REPEATS = 20;
+const NAMES: Record<Algorithm, string> = { onesweep: 'OneSweep', radix: 'webgpu-radix-sort', counting: 'three CountingSort' };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const controls = {
@@ -171,7 +174,9 @@ async function play(): Promise<boolean> {
     const now = await new Promise<number>(requestAnimationFrame);
     if (mine !== token || broken) return false;
     // Tiles due by now at the slider's speed, read every frame so it can change mid-sort.
-    due += unitsPerSecond(Number(controls.speed.value), total) * (now - last) / 1000;
+    // (A frame's time can be a little before last, and Infinity times a negative is -Infinity.)
+    const rate = unitsPerSecond(Number(controls.speed.value), total);
+    due = rate === Infinity ? Infinity : due + rate * Math.max(0, now - last) / 1000;
     last = now;
     if (due < 1) continue;
     const before = progress;
@@ -193,10 +198,95 @@ async function play(): Promise<boolean> {
 for (const name of ['algorithm', 'size', 'bits', 'pattern', 'tile', 'subgroups', 'spin'] as const) {
   controls[name].addEventListener('change', () => { stop(); void enqueue(rebuild); });
 }
+const ms = (timing: Timing) => (timing.ms === undefined ? 'n/a' : timing.ms.toFixed(3));
+
+/** The current sort's time at full speed. Its buffers end sorted, as the sort left them. */
+async function timeCurrent(): Promise<Timing> {
+  const { data, stepper } = current!;
+  if (stepper.time) {
+    return { ms: await stepper.time(REPEATS), method: data.device.features.has('timestamp-query') ? 'timestamps' : 'wall clock' };
+  }
+  return timeSort(data.device, (encoder) => data.reset(encoder), (encoder) => stepper.full(encoder), REPEATS);
+}
+
+/** Settings that rebuild the sort, locked while Run all runs; colour and speed stay free. */
+const locked = [controls.algorithm, controls.size, controls.bits, controls.pattern, controls.tile, controls.subgroups,
+  controls.spin, buttons.sort, buttons.shuffle, buttons.runall];
+function lock(on: boolean) {
+  for (const element of locked) element.disabled = on || broken || (element === controls.subgroups && !gpu!.hasSubgroups);
+  buttons.stop.hidden = !on;
+}
+
+function vsOneSweep(time: number | undefined, base: number | undefined) {
+  if (time === undefined || base === undefined) return '';
+  const ratio = time / base;
+  const x = (r: number) => `${r >= 10 ? r.toFixed(0) : r.toFixed(1)}x`;
+  return Math.abs(ratio - 1) < 0.05 ? '1x' : ratio > 1 ? `${x(ratio)} slower` : `${x(1 / ratio)} faster`;
+}
+
+/** Every sort that takes these values, in turn: played on the stage, then timed at full speed. */
+async function runAll() {
+  const mine = token;
+  const s = settings();
+  const table = $<HTMLTableElement>('table');
+  const caption = table.createCaption();
+  table.replaceChildren(caption);
+  caption.textContent = `Run all: ${s.n.toLocaleString('en')} ${s.pattern} ${s.bits}-bit values · ${REPEATS} sorts each, at full speed`;
+  table.insertRow().innerHTML = '<th>algorithm</th><th>GPU ms per sort</th><th>vs OneSweep</th><th>timed with</th>';
+  table.hidden = false;
+  lock(true);
+  let base: number | undefined;
+  try {
+    for (const algorithm of (['onesweep', 'radix', 'counting'] as const).filter((a) => a !== 'counting' || s.bits <= 16)) {
+      controls.algorithm.value = algorithm;
+      await rebuild();
+      if (!(await play())) return;
+      const timing = await timeCurrent();
+      if (mine !== token) return;
+      const sort = current!.stepper.sort;
+      if (algorithm === 'onesweep') base = timing.ms;
+      const name = sort
+        ? `OneSweep (tiles of ${256 * sort.keysPerThread}, ${sort.subgroups ? 'subgroups' : 'bitmasks'}, spin limit ${s.options.spinLimit})`
+        : NAMES[algorithm];
+      const row = table.insertRow();
+      for (const text of [name, ms(timing), vsOneSweep(timing.ms, base), timing.method]) row.insertCell().textContent = text;
+    }
+  } finally {
+    lock(false);
+  }
+}
+
 controls.colour.addEventListener('change', draw);
 buttons.shuffle.addEventListener('click', () => { stop(); seed++; void enqueue(rebuild); });
-buttons.sort.addEventListener('click', () => { stop(); void enqueue(play); });
+buttons.sort.addEventListener('click', () => {
+  stop();
+  void enqueue(async () => {
+    // At full speed there is nothing to watch: show the time instead.
+    if (!(await play()) || controls.speed.value !== '100') return;
+    const timing = await timeCurrent();
+    status.textContent += ` · ${ms(timing)} ms per sort (${timing.method})`;
+  });
+});
+buttons.runall.addEventListener('click', () => { stop(); void enqueue(runAll); });
+buttons.stop.addEventListener('click', stop);
 new ResizeObserver(draw).observe(canvas);
+
+const info = (gpu.device as GPUDevice & { adapterInfo?: GPUAdapterInfo }).adapterInfo;
+// In this order: Edge's and Chrome on iOS's agents also name Chrome or Safari.
+const names: [string, string][] = [['Edg', 'Edge'], ['CriOS', 'Chrome on iOS'], ['FxiOS', 'Firefox on iOS'], ['Firefox', 'Firefox'], ['Chrome', 'Chrome'], ['Version', 'Safari']];
+const browserName = names.map(([key, name]) => [name, new RegExp(`${key}/(\\d+)`).exec(navigator.userAgent)?.[1]])
+  .find(([, version]) => version)?.join(' ') ?? 'this browser';
+$('footer').innerHTML = '';
+$('footer').append(
+  `GPU: ${[info?.vendor, info?.architecture, info?.description].filter(Boolean).join(' ') || 'unknown'} · ${browserName} · ` +
+  `subgroups: ${gpu.hasSubgroups ? 'yes' : 'no'} · times from ${timingMethod(gpu.device) === 'timestamps'
+    ? 'GPU timestamps' : 'the wall clock from submit to completion (WebKit, or no timestamp queries)'}.`,
+  document.createElement('br'),
+  Object.assign(document.createElement('a'), { href: 'bench.html', textContent: 'The benchmark' }),
+  ': every sort at every size, checked. ',
+  Object.assign(document.createElement('a'), { href: 'https://github.com/elx3020/webgpu-radix-onesweep', textContent: 'Source on GitHub' }),
+  '.',
+);
 await enqueue(rebuild);
 
 /** For tests: one stepped sort, `chunk` tiles (or passes) at a time, read back and checked. */

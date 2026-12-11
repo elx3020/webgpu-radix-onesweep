@@ -29,7 +29,7 @@ export interface Stepper {
   view(): View;
   /** A whole sort, for timing (not CountingSort, which times itself). */
   full(encoder: GPUCommandEncoder): void;
-  /** GPU ms per sort, for a sort that can't be recorded into an encoder. */
+  /** GPU ms per sort, for a sort that can't be recorded into an encoder (three's timestamps, or the wall clock). */
   time?(repeats: number): Promise<number | undefined>;
   /** Fallbacks in the sorts begun so far by this stepper. */
   fallbacks(): Promise<number>;
@@ -209,8 +209,13 @@ export function countingSortStepper(gpu: Gpu, data: Data): Stepper {
     },
     async time(repeats) {
       const { device, renderer } = gpu;
-      if (!device.features.has('timestamp-query')) return undefined;
       await device.queue.onSubmittedWorkDone();
+      if (!device.features.has('timestamp-query')) { // the wall clock, three's own encoding included
+        const start = performance.now();
+        for (let r = 0; r < repeats; r++) sort.compute(renderer);
+        await device.queue.onSubmittedWorkDone();
+        return (performance.now() - start) / repeats;
+      }
       await renderer.resolveTimestampsAsync(TimestampQuery.COMPUTE); // drop what came before
       for (let r = 0; r < repeats; r++) sort.compute(renderer);
       await device.queue.onSubmittedWorkDone();
