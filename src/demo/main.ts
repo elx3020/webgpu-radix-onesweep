@@ -1,14 +1,13 @@
 import { verdict } from '../verdict.ts';
 import { type Colour, Stage } from './draw.ts';
 import { type Data, download, initGpu, makeData } from './gpu.ts';
-import { makeValues, type Pattern, unitsPerSecond } from './inputs.ts';
+import { formatMs, makeValues, type Pattern, repeatsFor, spinLimit, unitsPerSecond, vsOneSweep } from './inputs.ts';
 import { countingSortStepper, oneSweepStepper, type Progress, radixSortStepper, type Stepper } from './steppers.ts';
 import { type Timing, timeSort, timingMethod } from './timing.ts';
 
 type Algorithm = 'onesweep' | 'radix' | 'counting';
 interface SortOptions { spinLimit?: number; keysPerThread?: number; subgroups?: boolean }
 type AnyStepper = Stepper & { sort?: { subgroups: boolean; keysPerThread: number } };
-const REPEATS = 20;
 const NAMES: Record<Algorithm, string> = { onesweep: 'OneSweep', radix: 'webgpu-radix-sort', counting: 'three CountingSort' };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -95,7 +94,7 @@ const settings = () => ({
   bits: Number(controls.bits.value),
   pattern: controls.pattern.value as Pattern,
   options: {
-    spinLimit: Number(controls.spin.value),
+    spinLimit: spinLimit(controls.spin.value),
     keysPerThread: controls.tile.value === 'auto' ? undefined : Number(controls.tile.value),
     subgroups: controls.subgroups.checked,
   } as SortOptions,
@@ -120,6 +119,10 @@ async function rebuild() {
   if (!data || data.device !== device || current!.values !== values) {
     data?.dispose();
     data = makeData(device, makeValues(s.n, s.bits, s.pattern, seed), s.bits);
+  } else { // the same values, which the last sort left sorted (or half sorted): back to shuffled
+    const encoder = device.createCommandEncoder();
+    data.reset(encoder);
+    device.queue.submit([encoder.finish()]);
   }
   current = { data, values, stepper: makeStepper(s.algorithm, data, s.options), algorithm: s.algorithm };
   stage.use(device);
@@ -162,6 +165,7 @@ async function play(): Promise<boolean> {
   const mine = token;
   const { stepper } = current!;
   let progress = stepper.begin();
+  draw(); // the sort as it starts, not the last result: the first step can be a while at slow speeds
   let fallbacks = 0;
   const show = (before: Progress) => {
     status.textContent = describe(progress, fallbacks);
@@ -198,15 +202,16 @@ async function play(): Promise<boolean> {
 for (const name of ['algorithm', 'size', 'bits', 'pattern', 'tile', 'subgroups', 'spin'] as const) {
   controls[name].addEventListener('change', () => { stop(); void enqueue(rebuild); });
 }
-const ms = (timing: Timing) => (timing.ms === undefined ? 'n/a' : timing.ms.toFixed(3));
-
+// Show the spin limit the sort will use (typing past min/max isn't stopped by the browser).
+controls.spin.addEventListener('change', () => { controls.spin.value = String(spinLimit(controls.spin.value)); });
 /** The current sort's time at full speed. Its buffers end sorted, as the sort left them. */
 async function timeCurrent(): Promise<Timing> {
   const { data, stepper } = current!;
+  const repeats = repeatsFor(data.n);
   if (stepper.time) {
-    return { ms: await stepper.time(REPEATS), method: data.device.features.has('timestamp-query') ? 'timestamps' : 'wall clock' };
+    return { ms: await stepper.time(repeats), method: data.device.features.has('timestamp-query') ? 'timestamps' : 'wall clock' };
   }
-  return timeSort(data.device, (encoder) => data.reset(encoder), (encoder) => stepper.full(encoder), REPEATS);
+  return timeSort(data.device, (encoder) => data.reset(encoder), (encoder) => stepper.full(encoder), repeats);
 }
 
 /** Settings that rebuild the sort, locked while Run all runs; colour and speed stay free. */
@@ -217,13 +222,6 @@ function lock(on: boolean) {
   buttons.stop.hidden = !on;
 }
 
-function vsOneSweep(time: number | undefined, base: number | undefined) {
-  if (time === undefined || base === undefined) return '';
-  const ratio = time / base;
-  const x = (r: number) => `${r >= 10 ? r.toFixed(0) : r.toFixed(1)}x`;
-  return Math.abs(ratio - 1) < 0.05 ? '1x' : ratio > 1 ? `${x(ratio)} slower` : `${x(1 / ratio)} faster`;
-}
-
 /** Every sort that takes these values, in turn: played on the stage, then timed at full speed. */
 async function runAll() {
   const mine = token;
@@ -231,7 +229,7 @@ async function runAll() {
   const table = $<HTMLTableElement>('table');
   const caption = table.createCaption();
   table.replaceChildren(caption);
-  caption.textContent = `Run all: ${s.n.toLocaleString('en')} ${s.pattern} ${s.bits}-bit values · ${REPEATS} sorts each, at full speed`;
+  caption.textContent = `Run all: ${s.n.toLocaleString('en')} ${s.pattern} ${s.bits}-bit values · ${repeatsFor(s.n)} sorts each, at full speed`;
   table.insertRow().innerHTML = '<th>algorithm</th><th>GPU ms per sort</th><th>vs OneSweep</th><th>timed with</th>';
   table.hidden = false;
   lock(true);
@@ -249,7 +247,7 @@ async function runAll() {
         ? `OneSweep (tiles of ${256 * sort.keysPerThread}, ${sort.subgroups ? 'subgroups' : 'bitmasks'}, spin limit ${s.options.spinLimit})`
         : NAMES[algorithm];
       const row = table.insertRow();
-      for (const text of [name, ms(timing), vsOneSweep(timing.ms, base), timing.method]) row.insertCell().textContent = text;
+      for (const text of [name, formatMs(timing.ms), vsOneSweep(timing.ms, base), timing.method]) row.insertCell().textContent = text;
     }
   } finally {
     lock(false);
@@ -264,7 +262,7 @@ buttons.sort.addEventListener('click', () => {
     // At full speed there is nothing to watch: show the time instead.
     if (!(await play()) || controls.speed.value !== '100') return;
     const timing = await timeCurrent();
-    status.textContent += ` · ${ms(timing)} ms per sort (${timing.method})`;
+    status.textContent += ` · ${formatMs(timing.ms)} ms per sort (${timing.method})`;
   });
 });
 buttons.runall.addEventListener('click', () => { stop(); void enqueue(runAll); });

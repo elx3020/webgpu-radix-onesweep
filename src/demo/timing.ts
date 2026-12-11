@@ -9,8 +9,9 @@ export const timingMethod = (device: GPUDevice): Timing['method'] =>
 
 /**
  * GPU ms per `sort`: `repeats` of (reset, sort) in one command buffer minus `repeats` resets, divided
- * by `repeats`. From timestamps written by empty passes around each batch, as the benchmark does, or
- * from the wall clock of submitting each batch (the median of 3). The resets run first, so the
+ * by `repeats`. Each batch is its own submit, timed by timestamps written by empty passes around it,
+ * or by the wall clock from submit to completion. The median of 3 keeps one batch slowed by other
+ * work on the GPU (another tab, another app) out of the result. The resets run first, so the
  * buffers end sorted.
  */
 export async function timeSort(device: GPUDevice, reset: (encoder: GPUCommandEncoder) => void,
@@ -20,39 +21,34 @@ export async function timeSort(device: GPUDevice, reset: (encoder: GPUCommandEnc
     sort(encoder);
   };
   const method = timingMethod(device);
-  if (method === 'wall clock') {
-    const batch = async (body: (encoder: GPUCommandEncoder) => void) => {
-      const encoder = device.createCommandEncoder();
+  const batch = async (body: (encoder: GPUCommandEncoder) => void) => {
+    await device.queue.onSubmittedWorkDone();
+    const encoder = device.createCommandEncoder();
+    if (method === 'wall clock') {
       for (let r = 0; r < repeats; r++) body(encoder);
       const commands = encoder.finish();
-      await device.queue.onSubmittedWorkDone();
       const start = performance.now();
       device.queue.submit([commands]);
       await device.queue.onSubmittedWorkDone();
       return performance.now() - start;
-    };
-    const samples: number[] = [];
-    for (let trial = 0; trial < 3; trial++) {
-      const resets = await batch(reset);
-      samples.push((await batch(both) - resets) / repeats);
     }
-    return { ms: samples.sort((a, b) => a - b)[1], method };
+    const querySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+    const resolved = device.createBuffer({ size: 2 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    const mark = (m: number) => encoder.beginComputePass({ timestampWrites: { querySet, endOfPassWriteIndex: m } }).end();
+    mark(0);
+    for (let r = 0; r < repeats; r++) body(encoder);
+    mark(1);
+    encoder.resolveQuerySet(querySet, 0, 2, resolved, 0);
+    device.queue.submit([encoder.finish()]);
+    const t = new BigUint64Array((await download(device, resolved, 4)).buffer);
+    querySet.destroy();
+    resolved.destroy();
+    return Number(t[1] - t[0]) / 1e6;
+  };
+  const samples: number[] = [];
+  for (let trial = 0; trial < 3; trial++) {
+    const resets = await batch(reset);
+    samples.push((await batch(both) - resets) / repeats);
   }
-  // Marker m writes its end at index m: the resets run from marker 0 to 1, the sorts from 2 to 3.
-  const querySet = device.createQuerySet({ type: 'timestamp', count: 4 });
-  const resolved = device.createBuffer({ size: 4 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-  const encoder = device.createCommandEncoder();
-  const mark = (m: number) => encoder.beginComputePass({ timestampWrites: { querySet, endOfPassWriteIndex: m } }).end();
-  mark(0);
-  for (let r = 0; r < repeats; r++) reset(encoder);
-  mark(1);
-  mark(2);
-  for (let r = 0; r < repeats; r++) both(encoder);
-  mark(3);
-  encoder.resolveQuerySet(querySet, 0, 4, resolved, 0);
-  device.queue.submit([encoder.finish()]);
-  const t = new BigUint64Array((await download(device, resolved, 8)).buffer);
-  querySet.destroy();
-  resolved.destroy();
-  return { ms: Number(t[3] - t[2] - (t[1] - t[0])) / repeats / 1e6, method };
+  return { ms: samples.sort((a, b) => a - b)[1], method };
 }

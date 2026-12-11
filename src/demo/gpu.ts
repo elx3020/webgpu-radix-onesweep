@@ -42,9 +42,9 @@ export interface Data {
   dispose(): void;
 }
 
-const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-
 export function makeData(device: GPUDevice, keys: Uint32Array, bits: number): Data {
+  // Not at module level: without WebGPU, GPUBufferUsage is undefined, and the page must still load to say so.
+  const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
   const n = keys.length;
   const values = Uint32Array.from({ length: n }, (_, i) => i);
   const upload = (array: Uint32Array) => {

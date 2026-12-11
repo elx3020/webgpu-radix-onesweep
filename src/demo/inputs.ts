@@ -41,3 +41,29 @@ export function unitsPerSecond(speed: number, total: number): number {
 export function isWebKit(userAgent: string): boolean {
   return /AppleWebKit/.test(userAgent) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(userAgent);
 }
+
+/** The spin-limit field as the sort's u32 uniform takes it: a whole number in 0–256, 64 if unreadable. */
+export function spinLimit(text: string): number {
+  const value = Number(text);
+  if (text.trim() === '' || !Number.isFinite(value)) return 64;
+  return Math.min(256, Math.max(0, Math.trunc(value)));
+}
+
+/** Below this a time is under the timer's resolution (timestamps are rounded, and a sort can be a few µs). */
+const RESOLUTION_MS = 0.0005;
+
+export function formatMs(ms: number | undefined): string {
+  if (ms === undefined) return 'n/a';
+  return ms < RESOLUTION_MS ? '< 0.001' : ms.toFixed(3);
+}
+
+/** How a time compares with OneSweep's; empty when either is unknown or too small to compare. */
+export function vsOneSweep(time: number | undefined, base: number | undefined): string {
+  if (time === undefined || base === undefined || time < RESOLUTION_MS || base < RESOLUTION_MS) return '';
+  const ratio = time / base;
+  const x = (r: number) => `${r >= 10 ? r.toFixed(0) : r.toFixed(1)}x`;
+  return Math.abs(ratio - 1) < 0.05 ? '1x' : ratio > 1 ? `${x(ratio)} slower` : `${x(1 / ratio)} faster`;
+}
+
+/** Sorts per timed batch: more for small sorts, so the batch is long against the timer's rounding. */
+export const repeatsFor = (n: number) => (n <= 131072 ? 100 : 20);

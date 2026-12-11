@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isWebKit, makeValues, unitsPerSecond } from './inputs.ts';
+import { formatMs, isWebKit, makeValues, repeatsFor, spinLimit, unitsPerSecond, vsOneSweep } from './inputs.ts';
 
 test('random values are seeded and masked', () => {
   const a = makeValues(1000, 14, 'random', 1);
@@ -32,4 +32,35 @@ test('WebKit detection', () => {
   assert.equal(isWebKit('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'), true);
   assert.equal(isWebKit('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'), false);
   assert.equal(isWebKit('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0'), false);
+});
+
+test('the spin limit is a whole number in 0–256', () => {
+  assert.equal(spinLimit('64'), 64);
+  assert.equal(spinLimit('0'), 0);
+  assert.equal(spinLimit('-1'), 0); // as a u32 it would be 4294967295: no fallback at all
+  assert.equal(spinLimit('1e9'), 256);
+  assert.equal(spinLimit('3.7'), 3);
+  assert.equal(spinLimit(''), 64);
+  assert.equal(spinLimit('abc'), 64);
+});
+
+test('times and ratios stay readable at the timer resolution', () => {
+  assert.equal(formatMs(0.0123), '0.012');
+  assert.equal(formatMs(undefined), 'n/a');
+  assert.equal(formatMs(0), '< 0.001');
+  assert.equal(formatMs(-0.002), '< 0.001');
+  assert.equal(vsOneSweep(0.02, 0.02), '1x');
+  assert.equal(vsOneSweep(0.033, 0.02), '1.7x slower');
+  assert.equal(vsOneSweep(0.01, 0.02), '2.0x faster');
+  assert.equal(vsOneSweep(1.439, 0.02), '72x slower');
+  for (const [time, base] of [[0.03, 0], [0.03, -0.001], [0, 0.02], [-0.001, 0.02], [undefined, 0.02], [0.02, undefined]]) {
+    assert.equal(vsOneSweep(time, base), '');
+  }
+});
+
+test('small sorts are timed over more repeats', () => {
+  assert.equal(repeatsFor(1024), 100);
+  assert.equal(repeatsFor(131072), 100);
+  assert.equal(repeatsFor(1048576), 20);
+  assert.equal(repeatsFor(4194304), 20);
 });

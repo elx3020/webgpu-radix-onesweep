@@ -183,7 +183,8 @@ export function radixSortStepper(data: Data): Stepper {
 export function countingSortStepper(gpu: Gpu, data: Data): Stepper {
   if (data.bits > 16) throw new Error('CountingSort needs values of 16 bits or fewer');
   const sort = new CountingSort(data.n, { binCount: 1 << data.bits });
-  const keyNode = storage(new StorageBufferAttribute(data.keys, 1), 'uint', data.n);
+  const keyAttribute = new StorageBufferAttribute(data.keys, 1);
+  const keyNode = storage(keyAttribute, 'uint', data.n);
   sort.setBinNode(() => keyNode.element(instanceIndex));
   const backend = gpu.renderer.backend as unknown as { get(object: object): { buffer?: GPUBuffer } };
   let done = false;
@@ -223,7 +224,11 @@ export function countingSortStepper(gpu: Gpu, data: Data): Stepper {
       return total === undefined ? undefined : total / repeats;
     },
     fallbacks: async () => 0,
-    // ponytail: three's buffers for this sort stay allocated until the page closes, as in the benchmark.
-    dispose() {},
+    // A new CountingSort comes with every rebuild, so free its buffers now: three destroys an
+    // attribute's GPU buffer when the attribute is disposed. (Its pipelines stay cached.)
+    dispose() {
+      const nodes = [sort.binRead, sort.histogramAtomic, sort.offsetAtomic] as unknown as { value: { dispose(): void } }[];
+      for (const attribute of [keyAttribute, sort.orderAttribute, ...nodes.map((node) => node.value)]) attribute.dispose();
+    },
   };
 }
