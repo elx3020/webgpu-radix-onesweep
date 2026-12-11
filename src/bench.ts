@@ -20,6 +20,7 @@ import { instanceIndex, storage } from 'three/tsl';
 import { CountingSort } from 'three/addons/gpgpu/CountingSort.js';
 import { RadixSortKernel } from 'webgpu-radix-sort';
 import { OneSweep } from './onesweep.ts';
+import { verdict } from './verdict.ts';
 
 /** What the benchmark needs from a OneSweep version, in src/ or in lab/. */
 type SortClass = new (device: GPUDevice, keys: GPUBuffer, values: GPUBuffer, count: number, options: { bits: number; spinLimit: number }) => {
@@ -224,22 +225,6 @@ function markerPipeline() {
   const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
   const sink = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
   return { pipeline, bindGroup: device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: sink } }] }) };
-}
-
-/** Sorted keys, and values that are each key's original index: a stable sort keeps equal keys in index order. */
-function verdict(original: Uint32Array, keys: Uint32Array, values: Uint32Array): string {
-  const n = original.length;
-  const seen = new Uint8Array(n);
-  let stable = true;
-  for (let i = 0; i < n; i++) {
-    const v = values[i];
-    if (v >= n || seen[v]) return `✗ values not a permutation at ${i}`;
-    seen[v] = 1;
-    if (keys[i] !== original[v]) return `✗ key/value mismatch at ${i}`;
-    if (i > 0 && keys[i - 1] > keys[i]) return `✗ out of order at ${i}`;
-    if (i > 0 && keys[i - 1] === keys[i] && values[i - 1] > values[i]) stable = false;
-  }
-  return stable ? '✓' : '✓ unstable';
 }
 
 /** A sort recorded into a command encoder after the reset copy. */

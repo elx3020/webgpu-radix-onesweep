@@ -3,32 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WebGPU sort benchmark</title>
-    <style>
-      body { margin: 0; padding: 16px 20px; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
-      h1 { font-size: 18px; margin: 0 0 4px; }
-      p { margin: 4px 0 12px; color: #aaa; max-width: 60rem; line-height: 1.4; }
-      label, button { font: inherit; }
-      input[type=number] { width: 5rem; }
-      #methods label { white-space: nowrap; margin-right: 0.75rem; }
-      pre { font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; user-select: text; }
-    </style>
+    <title>OneSweep: a WebGPU radix sort, live</title>
   </head>
   <body>
-    <h1>WebGPU sort benchmark</h1>
-    <p>three.js CountingSort, webgpu-radix-sort, and our OneSweep with Decoupled Fallback, on one WebGPU device. Every result is read back and checked. Untick a sort to skip it. The output, including the errors and warnings at its end, is Markdown, ready to paste into an issue.</p>
-    <p>
-      <label>OneSweep spin limit <input id="spin" type="number" min="0" max="4096" value="64" /></label>
-      <label>GPU time <select id="timing">
-        <option value="timestamps">timestamps</option>
-        <option value="dispatch">timestamps on a dispatch (WebKit test)</option>
-        <option value="submit">wall clock of one submit</option>
-        <option value="off">off</option>
-      </select></label>
-      <button id="run" disabled>Run</button>
-    </p>
-    <p id="methods"></p>
-    <pre id="out">Starting WebGPU…</pre>
-    <script type="module" src="/src/main.ts"></script>
+    <canvas id="stage"></canvas>
+    <script type="module" src="/src/demo/main.ts"></script>
   </body>
 </html>
