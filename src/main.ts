@@ -1,31 +1,31 @@
 /**
- * Spike: times three GPU sorts on one WebGPU device and checks every result.
+ * Times GPU sorts on one WebGPU device and checks every result.
  *   - three.js CountingSort (one counting pass, bounded keys only)
  *   - webgpu-radix-sort (4-way radix sort, 2 bits a pass)
- *   - OneSweep with Decoupled Fallback (./onesweep.ts, 8 bits a pass)
+ *   - OneSweep v1 and v2 with Decoupled Fallback (./onesweep-v1.ts, ./onesweep-v2.ts, 8 bits a pass)
  *
  * Two times per sort:
  *   - wall: submit to queue completion, one submit per sort, including the reset copy of the
  *     unsorted data that starts every run (the "reset copy" column is that copy alone);
- *   - gpu: GPU time of the sort alone, from timestamps. Sorts we encode ourselves get a marker
- *     before and after them in one command buffer, so it is what the sort would cost inside a
- *     solver's own submit. three's CountingSort submits its own work, so it is timed with three's
- *     per-pass compute timestamps instead (markers around it would count the GPU idling between
- *     its four submits).
+ *   - gpu: GPU time of the sort alone, from timestamps. Sorts we encode ourselves are timed as a
+ *     batch, GPU_REPEATS of (reset copy, sort) in one command buffer minus GPU_REPEATS reset copies,
+ *     so it is what the sort would cost inside a solver's own submit, and coarse timestamps (Chrome
+ *     quantizes them unless its WebGPU developer features are on) divide out. three's CountingSort
+ *     submits its own work, so it is timed with three's per-pass compute timestamps instead
+ *     (markers around it would count the GPU idling between its four submits).
  */
 import { StorageBufferAttribute, TimestampQuery, WebGPURenderer } from 'three/webgpu';
 import { instanceIndex, storage } from 'three/tsl';
 import { CountingSort } from 'three/addons/gpgpu/CountingSort.js';
 import { RadixSortKernel } from 'webgpu-radix-sort';
-import { OneSweep } from './onesweep.ts';
+import { OneSweep as OneSweepV1 } from './onesweep-v1.ts';
+import { OneSweep as OneSweepV2 } from './onesweep-v2.ts';
 
-const SIZES = [2_048, 16_384, 131_072, 1_048_576, 4_194_304];
+const SIZES = [256, 2_048, 16_384, 131_072, 1_048_576, 4_194_304];
 /** Keys like a contact grid's cell hash (16 384 cells), and full 32-bit keys. */
 const KINDS = [{ name: 'grid 14-bit', bits: 14 }, { name: 'u32', bits: 32 }];
 /** Sorts averaged per GPU time. */
-const GPU_REPEATS = 50;
-/** Chrome rounds timestamps to this many nanoseconds unless its WebGPU developer features are on. */
-const COARSE_NS = 100_000n;
+const GPU_REPEATS = 100;
 
 interface Runner {
   run(): void;
@@ -53,8 +53,6 @@ device.addEventListener('uncapturederror', (event) => {
   errors.push((event as GPUUncapturedErrorEvent).error.message);
 });
 const timestamps = device.features.has('timestamp-query');
-/** Set once any timestamp comes back rounded to 100 µs. */
-let coarse = false;
 const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
 
 function upload(data: Uint32Array): GPUBuffer {
@@ -95,31 +93,31 @@ function pristine(keys: Uint32Array) {
 }
 
 /**
- * GPU milliseconds per `sort`, averaged over GPU_REPEATS in one command buffer. Each marker is an
- * empty pass writing a timestamp at its end, that is once the commands before it are done.
+ * GPU milliseconds per `sort`: GPU_REPEATS of (reset, sort) between two markers, minus GPU_REPEATS
+ * resets between two more. Each marker is an empty pass writing a timestamp at its end, that is
+ * once the commands before it are done.
  */
 async function gpuTime(reset: (encoder: GPUCommandEncoder) => void, sort: (encoder: GPUCommandEncoder) => void) {
   if (!timestamps) return undefined;
-  const count = 2 * GPU_REPEATS;
-  const querySet = device.createQuerySet({ type: 'timestamp', count });
-  const resolved = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+  const querySet = device.createQuerySet({ type: 'timestamp', count: 4 });
+  const resolved = device.createBuffer({ size: 4 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
   const encoder = device.createCommandEncoder();
   const mark = (index: number) => encoder.beginComputePass({ timestampWrites: { querySet, endOfPassWriteIndex: index } }).end();
+  mark(0);
   for (let r = 0; r < GPU_REPEATS; r++) {
     reset(encoder);
-    mark(2 * r);
     sort(encoder);
-    mark(2 * r + 1);
   }
-  encoder.resolveQuerySet(querySet, 0, count, resolved, 0);
+  mark(1);
+  mark(2);
+  for (let r = 0; r < GPU_REPEATS; r++) reset(encoder);
+  mark(3);
+  encoder.resolveQuerySet(querySet, 0, 4, resolved, 0);
   device.queue.submit([encoder.finish()]);
-  const times = new BigUint64Array(await download(resolved, count * 8));
+  const times = new BigUint64Array(await download(resolved, 4 * 8));
   querySet.destroy();
   resolved.destroy();
-  let total = 0n;
-  for (let r = 0; r < GPU_REPEATS; r++) total += times[2 * r + 1] - times[2 * r];
-  if (times.every((time) => time % COARSE_NS === 0n)) coarse = true;
-  return Number(total) / GPU_REPEATS / 1e6;
+  return Number(times[1] - times[0] - (times[3] - times[2])) / GPU_REPEATS / 1e6;
 }
 
 /** Sorted keys, and values that are each key's original index: a stable sort keeps equal keys in index order. */
@@ -229,16 +227,18 @@ const methods: Method[] = [
       });
     },
   },
-  oneSweep('OneSweep', () => Number(spinInput.value)),
-  oneSweep('OneSweep, fallback at once', () => 0),
+  oneSweep('OneSweep v1', OneSweepV1, () => Number(spinInput.value)),
+  oneSweep('OneSweep v1, fallback at once', OneSweepV1, () => 0),
+  oneSweep('OneSweep v2', OneSweepV2, () => Number(spinInput.value)),
+  oneSweep('OneSweep v2, fallback at once', OneSweepV2, () => 0),
 ];
 
-function oneSweep(name: string, spinLimit: () => number): Method {
+function oneSweep(name: string, Sort: typeof OneSweepV1 | typeof OneSweepV2, spinLimit: () => number): Method {
   return {
     name,
     setup(keys, bits) {
       const data = pristine(keys);
-      const sort = new OneSweep(device, data.target.keys, data.target.values, keys.length, { bits, spinLimit: spinLimit() });
+      const sort = new Sort(device, data.target.keys, data.target.values, keys.length, { bits, spinLimit: spinLimit() });
       return encoded(keys, data, (encoder) => sort.encode(encoder), {
         async note() {
           const perPass = (await sort.fallbacks()) / (sort.runs * sort.passes);
@@ -287,8 +287,8 @@ function describe(): string {
   const features = ['subgroups', 'timestamp-query', 'shader-f16'].filter((f) => device.features.has(f as GPUFeatureName));
   return `GPU: ${gpu}\nUser agent: ${navigator.userAgent}\nDevice features (none used by these sorts except timestamps): ${features.join(', ') || 'none'}\n` +
     `Workgroup storage limit: ${device.limits.maxComputeWorkgroupStorageSize} bytes\n` +
-    'Each cell: wall ms (median per sort, one submit each, incl. the reset copy) / gpu ms (mean of ' +
-    `${GPU_REPEATS} sorts from timestamps, sort alone), then the check. fb: OneSweep fallbacks per digit pass.\n` +
+    'Each cell: wall ms (median per sort, one submit each, incl. the reset copy) / gpu ms (per sort, from timestamps around a batch of ' +
+    `${GPU_REPEATS} in one command buffer, sort alone), then the check. fb: OneSweep fallbacks per digit pass.\n` +
     (timestamps ? '' : 'No timestamp-query on this device: gpu times are n/a.\n');
 }
 
@@ -297,7 +297,6 @@ const format = (ms: number | undefined) => (ms === undefined ? 'n/a' : ms.toFixe
 async function runAll() {
   button.disabled = true;
   errors.length = 0;
-  coarse = false;
   let text = describe();
   out.textContent = text;
   for (const kind of KINDS) {
@@ -326,10 +325,6 @@ async function runAll() {
       text += `| ${n.toLocaleString('en')} | ${cells.join(' | ')} |\n`;
       out.textContent = text;
     }
-  }
-  if (coarse) {
-    text += '\nTimestamps here are rounded to 100 µs, so gpu times are means of rounded values and rough below ' +
-      '~0.1 ms. For full resolution enable chrome://flags/#enable-webgpu-developer-features.\n';
   }
   out.textContent = `${text}\nDone.`;
   button.disabled = false;
