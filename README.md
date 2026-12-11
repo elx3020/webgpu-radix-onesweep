@@ -59,11 +59,22 @@ npm run dev        # http://localhost:5175
 npm run dev:phone  # https on the LAN, for WebGPU on a phone
 ```
 
-Open the page in a browser with WebGPU and press **Run**, or open `/?run` to start at once. Untick a sort to leave it out. **GPU time** picks how the GPU column is measured: timestamps (the default), the wall clock of one submit (no timestamps needed, but it includes the browser's cost of processing the commands, which inflates sorts with many dispatches), or off. The results come out as a Markdown table, followed by every error and warning the page saw: console errors and warnings, GPU errors, and device loss. A step that takes over 30 s, or a lost device, stops the run and says where it stopped. Each cell shows wall ms (median, one submit per sort, including a reset copy of the input) / GPU ms, then the check. GPU ms comes from timestamps around a batch of 100 sorts in one command buffer, minus 100 reset copies, so Chrome's coarse timestamps don't matter. Wall ms is mostly submit overhead (about 0.15–0.2 ms) for anything under 1M keys.
+Open the page in a browser with WebGPU and press **Run**, or open `/?run` to start at once. Untick a sort to leave it out.
 
-### Results
+**GPU time** picks how the GPU column is measured. Each option times a batch of 100 sorts in one command buffer, minus 100 reset copies:
+- **timestamps** (default): timestamp markers around each batch. Coarse browser timestamps divide out over the batch. This loses the device on the iPad (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)).
+- **wall clock of one submit**: from submitting the batch until the queue is done. It needs no timestamps, but it includes the browser's work processing the commands, which inflates sorts with many dispatches.
+- **off**.
 
-These are GPU ms per sort, for the sort alone, on an NVIDIA Blackwell GPU in Chrome 158 (2026-12-11). Every result was checked, and both OneSweep versions were stable.
+The output is Markdown: one table per key kind, then every error and warning the page saw (console errors and warnings, GPU errors, device loss). Each cell shows wall ms (median, one submit per sort, including a reset copy of the input) / GPU ms, then the check. A step that takes over 30 s, or a lost device, stops the run and names the step.
+
+## Results
+
+Every result on both devices was checked: sorted, a permutation of the input, and stable for both OneSweep versions.
+
+### NVIDIA Blackwell (Chrome 158, Windows)
+
+GPU ms per sort, sort alone, from timestamps (2026-12-11).
 
 | Keys | n | three `CountingSort` | webgpu-radix-sort | OneSweep v1 | OneSweep v2 |
 |---|---|---|---|---|---|
@@ -80,21 +91,72 @@ These are GPU ms per sort, for the sort alone, on an NVIDIA Blackwell GPU in Chr
 | u32 | 1M | n/a | 0.856 | 0.517 | **0.492** |
 | u32 | 4M | n/a | 3.674 | 1.847 | **1.719** |
 
-v2 is now the fastest at every size: from 1.4x faster than webgpu-radix-sort (16k grid keys) to over 5x (256 keys).
+Here v2 is the fastest at every size, from 1.4x faster than webgpu-radix-sort (16k grid keys) to over 5x (256 keys). The wall-clock column is mostly submit overhead (0.15–0.2 ms) below 1M keys.
 
 - **Tile size by input size** made most of the difference below about 200k keys. v1's 2048-key tiles left only 1–8 workgroups busy at 2k–16k keys; 256-key tiles keep 8–64 busy. A sweep over 1–16 keys per thread on this GPU set the thresholds. 16 keys per thread never won, so v2 stays within the 16 KB of workgroup memory WebGPU guarantees.
 - **One workgroup for the whole sort** wins only up to 512 keys, where it is up to 3x faster. Above that, one workgroup running every ranking round in series loses to many small tiles.
 - **No buffer clears** gave about 5% at 1M–4M keys.
-- **Publishing a tile's counts before ranking** made no measurable difference to speed here. With a spin limit of 0, though, v1 fell back about 170 times per pass at 1M keys and v2 not once: tiles now almost never find a predecessor unpublished. That should matter on GPUs that schedule workgroups less fairly. It also means the fallback-at-once column no longer exercises the fallback on NVIDIA. It was tested separately, by disabling the early publish, which forced up to 52,741 fallbacks per sort, all with correct results.
+- **Publishing a tile's counts before ranking** made no measurable difference to speed here. With a spin limit of 0, though, v1 fell back about 170 times per pass at 1M keys and v2 not once: tiles now almost never find a predecessor unpublished. It also means the fallback-at-once column no longer exercises v2's fallback on NVIDIA. It was tested separately, by disabling the early publish, which forced up to 52,741 fallbacks per sort, all with correct results.
 - **Unrolling the per-key loops** in the generated WGSL didn't change the sweep, because the compiler already unrolls it. It made the one-workgroup sort about 8% faster.
 
-Per byte moved, OneSweep is still several times slower than a plain copy, so large inputs have room left. None of this has been measured on the Pixel 8 or iPad M2 yet, where the tile thresholds may differ and the fallback should actually run.
+Per byte moved, OneSweep is still several times slower than a plain copy, so large inputs have room left.
+
+### iPad (Chrome 158 for iOS, which is WebKit on Metal; iPadOS 27.2.1)
+
+GPU ms per sort, from the wall clock of one submit (2026-12-11), because timestamps lose the device here (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)). OneSweep records at most 6 dispatches per sort, so that method adds little to it. On the NVIDIA it read about 4% above timestamps for v2 at 4M keys, and a few µs above at small sizes. three's `CountingSort` is still timed by its own timestamps, which work. webgpu-radix-sort was left out; its only iPad run lost the device under timestamps. The browser reports the GPU only as "apple".
+
+| Keys | n | three `CountingSort` | OneSweep v1 | OneSweep v2 |
+|---|---|---|---|---|
+| 14-bit grid | 256 | 1.989 | 0.150 | **0.070** |
+| 14-bit grid | 2k | 1.991 | 0.200 | **0.120** |
+| 14-bit grid | 16k | 1.998 | **0.220** | 0.260 |
+| 14-bit grid | 131k | 2.050 | **0.460** | **0.460** |
+| 14-bit grid | 1M | 2.478 | 2.140 | **1.540** |
+| 14-bit grid | 4M | **3.721** | 7.620 | 7.260 |
+| u32 | 256 | n/a | 0.270 | **0.080** |
+| u32 | 2k | n/a | 0.310 | **0.200** |
+| u32 | 16k | n/a | **0.350** | 0.390 |
+| u32 | 131k | n/a | 0.790 | **0.730** |
+| u32 | 1M | n/a | 4.060 | **2.890** |
+| u32 | 4M | n/a | 15.300 | **14.430** |
+
+Fallbacks per digit pass, averaged over every sort the page ran:
+
+| Keys | n | v1, spin limit 64 | v1, spin limit 0 | v2, either |
+|---|---|---|---|---|
+| 14-bit grid | 131k | 0.5 | 4.7 | 0 |
+| 14-bit grid | 1M | 3.0 | 37 | 0 |
+| 14-bit grid | 4M | 9.6 | 76 | 0 |
+| u32 | 131k | 1.2 | 3.5 | 0 |
+| u32 | 1M | 4.4 | 30 | 0 |
+| u32 | 4M | 10 | 84 | 0 |
+
+- **The fallback is needed on Apple.** v1 falls back even at the default spin limit of 64, which never happened on NVIDIA. Every result stayed correct, so the fallback works where it matters.
+- **v2 never falls back on Apple either, even at a spin limit of 0.** Publishing counts before ranking is what keeps tiles from waiting here.
+- **v2 against v1:** 1.5–3.4x faster up to 2k keys, about 1.4x at 1M, and 5% at 4M. **At 16k keys v2 is 10–20% slower.** It uses 256-key tiles there, a threshold tuned on NVIDIA; this GPU seems to want larger tiles at that size.
+- **three's `CountingSort` beats both OneSweeps at 4M grid keys** (3.7 against 7.3–7.6 ms), despite its one-thread prefix pass costing a flat ~2 ms. It makes one pass over the keys and writes only an index per key, unstably. A 14-bit OneSweep makes two passes that move keys and values, and this GPU has far less bandwidth than the Blackwell. That makes a parallel counting sort for grid keys (proposal 9 in the analysis) more interesting for phones.
+- **Speed:** the iPad is 6–10x slower than the Blackwell from 2k keys up, for v2. The timing methods differ between the two devices, which matters by a few percent for OneSweep.
+- **Overhead:** a submit is cheap on the iPad. The reset copy alone took 0.03 ms of wall clock, so wall and GPU times are close.
+
+## Known issue: GPU timestamps lose the device on the iPad
+
+With **GPU time** set to timestamps, every sort the page times itself (webgpu-radix-sort, OneSweep v1 and v2) loses the WebGPU device in its GPU-time step. Each had already sorted correctly in its wall-time step. The device-lost reason is "unknown", with no message. Before the page had timeouts, the run then hung, presumably on a wait that the lost device never resolved.
+
+What the runs establish:
+- **The timestamp markers are the trigger.** The same batch, 100 × (reset copy, sort) in one command buffer, completes with "wall clock of one submit". That mode differs only by leaving out the markers and the query resolve.
+- **The markers alone are fine.** The reset-copy column's batch, markers around copies with no compute work, survived.
+- **three's timestamps work.** three writes begin and end timestamps on passes that do work. The page's markers are empty compute passes that write only an end timestamp.
+
+What isn't known is which of those differences Metal rejects. WebKit doesn't pass Metal's error to the page. A likely fix, untested: give each marker pass one tiny dispatch and write both begin and end timestamps, as three does. Until then, use "wall clock of one submit" on the iPad.
 
 ## Next
 
+- Sweep the tile size on the iPad: v2 loses to v1 at 16k keys there.
+- Fix the timestamp markers on WebKit, then run webgpu-radix-sort on the iPad.
+- For grid keys, try a parallel counting sort: three's serial one already beats OneSweep at 4M keys on the iPad.
 - Let each thread look back for its own digit, instead of the whole workgroup moving in lockstep.
-- Rank with subgroup ballots where `subgroups` is available, and keep the current path as the fallback. Ranking appears to dominate: one workgroup takes about 17 µs per pass to rank and shuffle 2048 keys.
-- Measure on Apple and ARM GPUs, and re-sweep the tile size there.
+- Rank with subgroup ballots where `subgroups` is available, and keep the current path as the fallback. Ranking appears to dominate: one workgroup takes about 17 µs per pass to rank and shuffle 2048 keys on the Blackwell. The iPad's WebGPU doesn't offer subgroups.
+- Measure on an ARM GPU (Pixel 8).
 
 ## References
 
