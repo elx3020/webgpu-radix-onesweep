@@ -15,5 +15,7 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "types": ["vite/client", "@webgpu/types"],
-  }
+  },
+  // Node runs the tests (node --test strips the types); they import node: modules, which the browser types lack.
+  "exclude": ["node_modules", "dist", "src/**/*.test.ts"]
 }
