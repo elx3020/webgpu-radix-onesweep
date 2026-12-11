@@ -2,7 +2,7 @@
  * Times GPU sorts on one WebGPU device and checks every result.
  *   - three.js CountingSort (one counting pass, bounded keys only)
  *   - webgpu-radix-sort (4-way radix sort, 2 bits a pass)
- *   - OneSweep v1 and v2 with Decoupled Fallback (./onesweep-v1.ts, ./onesweep-v2.ts, 8 bits a pass)
+ *   - OneSweep v1, v2 and v3 with Decoupled Fallback (./onesweep-v*.ts, 8 bits a pass)
  *
  * Two times per sort:
  *   - wall: submit to queue completion, one submit per sort, including the reset copy of the
@@ -20,6 +20,7 @@ import { CountingSort } from 'three/addons/gpgpu/CountingSort.js';
 import { RadixSortKernel } from 'webgpu-radix-sort';
 import { OneSweep as OneSweepV1 } from './onesweep-v1.ts';
 import { OneSweep as OneSweepV2 } from './onesweep-v2.ts';
+import { OneSweep as OneSweepV3 } from './onesweep-v3.ts';
 
 const SIZES = [256, 2_048, 16_384, 131_072, 1_048_576, 4_194_304];
 /** Keys like a contact grid's cell hash (16 384 cells), and full 32-bit keys. */
@@ -296,9 +297,11 @@ const methods: Method[] = [
   oneSweep('OneSweep v1, fallback at once', OneSweepV1, () => 0),
   oneSweep('OneSweep v2', OneSweepV2, () => Number(spinInput.value)),
   oneSweep('OneSweep v2, fallback at once', OneSweepV2, () => 0),
+  oneSweep('OneSweep v3', OneSweepV3, () => Number(spinInput.value)),
+  oneSweep('OneSweep v3, fallback at once', OneSweepV3, () => 0),
 ];
 
-function oneSweep(name: string, Sort: typeof OneSweepV1 | typeof OneSweepV2, spinLimit: () => number): Method {
+function oneSweep(name: string, Sort: typeof OneSweepV1 | typeof OneSweepV2 | typeof OneSweepV3, spinLimit: () => number): Method {
   return {
     name,
     setup(keys, bits) {
@@ -307,7 +310,7 @@ function oneSweep(name: string, Sort: typeof OneSweepV1 | typeof OneSweepV2, spi
       return encoded(keys, data, (encoder) => sort.encode(encoder), {
         async note() {
           const perPass = (await sort.fallbacks()) / (sort.runs * sort.passes);
-          return `fb ${perPass < 10 ? perPass.toFixed(1) : Math.round(perPass)}/pass`;
+          return `fb ${perPass < 10 ? perPass.toFixed(1) : Math.round(perPass)}/pass${'subgroups' in sort && sort.subgroups ? ', subgroups' : ''}`;
         },
         dispose: () => sort.dispose(),
       });
@@ -359,7 +362,7 @@ function describe(): string {
   const info = (device as GPUDevice & { adapterInfo?: GPUAdapterInfo }).adapterInfo;
   const gpu = info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' / ') : 'unknown GPU';
   const features = ['subgroups', 'timestamp-query', 'shader-f16'].filter((f) => device.features.has(f as GPUFeatureName));
-  return `GPU: ${gpu}\nUser agent: ${navigator.userAgent}\nDevice features (none used by these sorts except timestamps): ${features.join(', ') || 'none'}\n` +
+  return `GPU: ${gpu}\nUser agent: ${navigator.userAgent}\nDevice features (v3 ranks with subgroups when it has them; timestamps time the GPU): ${features.join(', ') || 'none'}\n` +
     `Workgroup storage limit: ${device.limits.maxComputeWorkgroupStorageSize} bytes\n` +
     `Each cell: wall ms (median per sort, one submit each, incl. the reset copy) / ${GPU_TIMING[timingSelect.value]}, ` +
     'then the check. fb: OneSweep fallbacks per digit pass.\n' +

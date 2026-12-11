@@ -4,7 +4,7 @@ A portable OneSweep radix sort for WebGPU, and a benchmark that compares it with
 
 The sort is LSD radix sort following OneSweep (Adinets & Merrill, 2022), with Decoupled Fallback (Smith, Levien & Owens) so it does not depend on forward-progress guarantees that WebGPU doesn't give. It sorts u32 keys with u32 values, is stable, and uses no optional WebGPU features. It is being developed here first and will later be used in a cloth solver for contact grids.
 
-There are two versions. `src/onesweep-v2.ts` is the current one. `src/onesweep-v1.ts` is kept unchanged as the baseline that v2 is measured against.
+There are three versions, each kept unchanged once the next one exists so it can be measured against: `src/onesweep-v1.ts`, `src/onesweep-v2.ts`, and the current `src/onesweep-v3.ts`. v3 ranks keys with subgroup operations when the device has them, and falls back to workgroup-memory bitmasks when it doesn't.
 
 ## How it works
 
@@ -28,7 +28,7 @@ WebGPU doesn't promise that one workgroup keeps running while another waits on i
 Subgroups are an optional WebGPU feature, so they aren't used. Threads with the same digit find each other through per-digit bitmasks in workgroup memory instead.
 
 ```ts
-import { OneSweep } from './src/onesweep-v2.ts';
+import { OneSweep } from './src/onesweep-v3.ts';
 
 const sort = new OneSweep(device, keysBuffer, valuesBuffer, count, { bits: 32, spinLimit: 64 });
 const encoder = device.createCommandEncoder();
@@ -46,8 +46,8 @@ The page sorts the same keys with each method on one WebGPU device, reads every 
 |---|---|
 | three.js `CountingSort` (0.187) | One counting pass; keys of 16 bits or fewer only |
 | [webgpu-radix-sort](https://github.com/kishimisu/WebGPU-Radix-Sort) (1.0.7) | 4-way radix sort, 2 bits a pass (Ha, Krüger & Silva 2009) |
-| OneSweep v1, v2 | This repo, at the page's spin limit |
-| OneSweep v1, v2, fallback at once | Spin limit 0: a workgroup falls back on the first look that finds a tile unpublished |
+| OneSweep v1, v2, v3 | This repo, at the page's spin limit |
+| OneSweep v1, v2, v3, fallback at once | Spin limit 0: a workgroup falls back on the first look that finds a tile unpublished |
 
 Keys are 14-bit "grid" keys (contact-grid cell hashes) and full u32 keys, from 256 to 4M of them.
 
@@ -74,24 +74,31 @@ Every result on both devices was checked: sorted, a permutation of the input, an
 
 ### NVIDIA Blackwell (Chrome 158, Windows)
 
-GPU ms per sort, sort alone, from timestamps (2026-12-11).
+GPU ms per sort, sort alone, from timestamps, all columns from one session (2026-12-11). Absolute times on this machine vary by about 10% between sessions. Below about 16k keys a cell moves by 5–10 µs between runs: a rerun gave v2 0.027 and v3 0.014 at 16k grid keys.
 
-| Keys | n | three `CountingSort` | webgpu-radix-sort | OneSweep v1 | OneSweep v2 |
-|---|---|---|---|---|---|
-| 14-bit grid | 256 | 1.426 | 0.034 | 0.014 | **0.003** |
-| 14-bit grid | 2k | 1.421 | 0.035 | 0.041 | **0.015** |
-| 14-bit grid | 16k | 1.432 | 0.035 | 0.046 | **0.025** |
-| 14-bit grid | 131k | 1.419 | 0.098 | 0.056 | **0.050** |
-| 14-bit grid | 1M | 1.469 | 0.427 | 0.249 | **0.234** |
-| 14-bit grid | 4M | 1.613 | 1.832 | 0.887 | **0.828** |
-| u32 | 256 | n/a | 0.070 | 0.027 | **0.013** |
-| u32 | 2k | n/a | 0.071 | 0.084 | **0.028** |
-| u32 | 16k | n/a | 0.070 | 0.093 | **0.047** |
-| u32 | 131k | n/a | 0.197 | 0.113 | **0.102** |
-| u32 | 1M | n/a | 0.856 | 0.517 | **0.492** |
-| u32 | 4M | n/a | 3.674 | 1.847 | **1.719** |
+| Keys | n | three `CountingSort` | webgpu-radix-sort | OneSweep v1 | OneSweep v2 | OneSweep v3 |
+|---|---|---|---|---|---|---|
+| 14-bit grid | 256 | 1.427 | 0.036 | 0.014 | **0.004** | 0.007 |
+| 14-bit grid | 2k | 1.444 | 0.036 | 0.048 | 0.014 | **0.012** |
+| 14-bit grid | 16k | 1.431 | 0.037 | 0.053 | 0.039 | **0.007** |
+| 14-bit grid | 131k | 1.425 | 0.115 | 0.047 | 0.066 | **0.033** |
+| 14-bit grid | 1M | 1.465 | 0.466 | 0.286 | 0.265 | **0.151** |
+| 14-bit grid | 4M | 1.652 | 1.942 | 0.986 | 0.914 | **0.483** |
+| u32 | 256 | n/a | 0.087 | 0.028 | **0.012** | **0.012** |
+| u32 | 2k | n/a | 0.084 | 0.100 | **0.030** | 0.031 |
+| u32 | 16k | n/a | 0.090 | 0.101 | 0.052 | **0.035** |
+| u32 | 131k | n/a | 0.222 | 0.128 | 0.112 | **0.070** |
+| u32 | 1M | n/a | 0.932 | 0.573 | 0.553 | **0.289** |
+| u32 | 4M | n/a | 3.935 | 2.028 | 1.896 | **0.902** |
 
-Here v2 is the fastest at every size, from 1.4x faster than webgpu-radix-sort (16k grid keys) to over 5x (256 keys). The wall-clock column is mostly submit overhead (0.15–0.2 ms) below 1M keys.
+v3 is about 2x faster than v2 from 131k keys up, and 4.4x faster than webgpu-radix-sort at 4M u32 keys. The wall-clock column is mostly submit overhead (0.15–0.2 ms) below 1M keys.
+
+What v3 changed (measured against v2 in the same session):
+- **Ranking with subgroup ballots** about halves the time from 131k keys up (4M u32 keys: 1.88 → 0.94 ms). Ranking was the main cost, as suspected. Each key takes 9 ballots (8 digit bits plus "past the end") to find the lanes that share its digit, and one lane per digit adds the subgroup's count to a per-subgroup counter, so a ranking round needs no barriers. Because ranking got cheaper, bigger tiles win sooner, so the subgroup path has its own tile-size thresholds from a new sweep. It loads each subgroup's keys as one contiguous run, which keeps the sort stable.
+- **Per-thread look-back**, measured without subgroups: about 10% faster than v2 at 2k–131k keys, where small tiles make the walk back long, and within a few percent of v2 from 1M keys up. Each thread walks back for its own digit with plain loads and no barriers. The workgroup only meets to vote on which stalled tile to count itself.
+- At 256 keys, v3 with subgroups is a few µs slower than v2 on grid keys in both runs. Its one-workgroup sort pays for a scan across subgroups in every pass.
+
+What v2 changed (measured against v1 in an earlier session):
 
 - **Tile size by input size** made most of the difference below about 200k keys. v1's 2048-key tiles left only 1–8 workgroups busy at 2k–16k keys; 256-key tiles keep 8–64 busy. A sweep over 1–16 keys per thread on this GPU set the thresholds. 16 keys per thread never won, so v2 stays within the 16 KB of workgroup memory WebGPU guarantees.
 - **One workgroup for the whole sort** wins only up to 512 keys, where it is up to 3x faster. Above that, one workgroup running every ranking round in series loses to many small tiles.
@@ -102,6 +109,8 @@ Here v2 is the fastest at every size, from 1.4x faster than webgpu-radix-sort (1
 Per byte moved, OneSweep is still several times slower than a plain copy, so large inputs have room left.
 
 ### iPad (Chrome 158 for iOS, which is WebKit on Metal; iPadOS 27.2.1)
+
+v3 hasn't been run on the iPad yet. Its WebGPU has no subgroups, so v3 there is v2 plus the per-thread look-back. The look-back is the change most likely to fix v2's slowdown at 16k keys, if many barrier-bound look-back steps are its cause.
 
 GPU ms per sort, from the wall clock of one submit (2026-12-11), because timestamps lose the device here (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)). OneSweep records at most 6 dispatches per sort, so that method adds little to it. On the NVIDIA it read about 4% above timestamps for v2 at 4M keys, and a few µs above at small sizes. three's `CountingSort` is still timed by its own timestamps, which work. webgpu-radix-sort was left out; its only iPad run lost the device under timestamps. The browser reports the GPU only as "apple".
 
@@ -151,12 +160,11 @@ What isn't known is which of those differences Metal rejects. WebKit doesn't pas
 
 ## Next
 
-- Sweep the tile size on the iPad: v2 loses to v1 at 16k keys there.
+- Run v3 on the iPad (GPU time: wall clock of one submit), and sweep the tile size there.
 - Fix the timestamp markers on WebKit, then run webgpu-radix-sort on the iPad.
 - For grid keys, try a parallel counting sort: three's serial one already beats OneSweep at 4M keys on the iPad.
-- Let each thread look back for its own digit, instead of the whole workgroup moving in lockstep.
-- Rank with subgroup ballots where `subgroups` is available, and keep the current path as the fallback. Ranking appears to dominate: one workgroup takes about 17 µs per pass to rank and shuffle 2048 keys on the Blackwell. The iPad's WebGPU doesn't offer subgroups.
-- Measure on an ARM GPU (Pixel 8).
+- Skip the subgroup scan in the one-workgroup sort, where it costs a few µs.
+- Measure on an ARM GPU (Pixel 8), which may offer subgroups narrower than 32 lanes; v3 then falls back to bitmask ranking.
 
 ## References
 
