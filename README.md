@@ -6,6 +6,8 @@ The sort is an LSD radix sort following OneSweep (Adinets & Merrill, 2022), with
 
 On an NVIDIA Blackwell in Chrome it sorts 4M u32 keys in 0.86 ms, 4.4x faster than webgpu-radix-sort; see [Results](#results).
 
+**[Watch it sort live](https://elx3020.github.io/webgpu-radix-onesweep/)** on your own GPU, or run [the benchmark](https://elx3020.github.io/webgpu-radix-onesweep/bench.html) there.
+
 ## Usage
 
 ```ts
@@ -51,9 +53,13 @@ The sort takes 8 bits per pass, so 4 passes for a 32-bit key and 2 for a 14-bit 
 - **Tile ids in start order.** Each workgroup takes its tile id from an atomic counter when it starts, so it only waits on tiles that a running workgroup owns.
 - **The fallback.** After a bounded number of fruitless looks at a tile (the spin limit), the waiting workgroup counts that tile's digits from its keys and publishes them itself. Nothing waits forever.
 
+## Demo
+
+The [demo](https://elx3020.github.io/webgpu-radix-onesweep/) draws the values as pixel columns, one per value and as tall as the value, and sorts them live with OneSweep, webgpu-radix-sort or three.js `CountingSort`. Every frame is drawn from the sort's own GPU buffers, mid-sort. OneSweep runs a few tiles per frame: its workgroups take their tiles from a ticket and wait only on lower tiles, so the demo can dispatch each pass in pieces from outside, with no demo code in `src/onesweep.ts`. **Run all** plays each sort on the same values, then times it at full speed. Times come from GPU timestamps, or on WebKit from the wall clock from submit to completion (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)).
+
 ## Benchmark
 
-The page sorts the same keys with each method on one WebGPU device, reads every result back, and checks that it is sorted, a permutation of the input, and stable.
+The benchmark page sorts the same keys with each method on one WebGPU device, reads every result back, and checks that it is sorted, a permutation of the input, and stable.
 
 | Method | Notes |
 |---|---|
@@ -64,17 +70,17 @@ The page sorts the same keys with each method on one WebGPU device, reads every 
 
 Keys are 14-bit "grid" keys (contact-grid cell hashes) and full u32 keys, from 256 to 4M of them.
 
-Versions under development live in a local, gitignored `lab/` folder. The page adds a column for every `lab/onesweep-*.ts` it finds, which is how a candidate is measured before it replaces `src/onesweep.ts`.
+Versions under development live in a local, gitignored `lab/` folder. The benchmark adds a column for every `lab/onesweep-*.ts` it finds, which is how a candidate is measured before it replaces `src/onesweep.ts`.
 
 ### Running it
 
 ```sh
 npm install
-npm run dev        # http://localhost:5175
+npm run dev        # http://localhost:5175 (the demo; the benchmark is /bench.html)
 npm run dev:phone  # https on the LAN, for WebGPU on a phone
 ```
 
-Open the page in a browser with WebGPU and press **Run**, or open `/?run` to start at once. Untick a sort to leave it out.
+Open `/bench.html` in a browser with WebGPU and press **Run**, or open `/bench.html?run` to start at once. Untick a sort to leave it out.
 
 **GPU time** picks how the GPU column is measured. Each option times a batch of 100 sorts in one command buffer, minus 100 reset copies:
 - **timestamps** (default): timestamp markers around each batch. Coarse browser timestamps divide out over the batch. This loses the device on the iPad (see [Known issue](#known-issue-gpu-timestamps-lose-the-device-on-the-ipad)).
@@ -174,7 +180,6 @@ What isn't known is which of those differences Metal rejects. WebKit doesn't pas
 - **A parallel counting sort for grid keys,** measured on both devices against OneSweep.
 - **Run "timestamps on a dispatch" on the iPad.** If it works, make it the default and run webgpu-radix-sort there.
 - **Skip the subgroup scan in the one-workgroup sort,** where it costs a few µs on NVIDIA.
-- **A visual demo on GitHub Pages** that shows the sort working on a row of pixels.
 
 ## References
 
