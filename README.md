@@ -59,7 +59,7 @@ npm run dev        # http://localhost:5175
 npm run dev:phone  # https on the LAN, for WebGPU on a phone
 ```
 
-Open the page in a browser with WebGPU and press **Run**, or open `/?run` to start at once. The results come out as a Markdown table. Each cell shows wall ms (median, one submit per sort, including a reset copy of the input) / GPU ms, then the check. GPU ms comes from timestamps around a batch of 100 sorts in one command buffer, minus 100 reset copies, so Chrome's coarse timestamps don't matter. Wall ms is mostly submit overhead (about 0.15–0.2 ms) for anything under 1M keys.
+Open the page in a browser with WebGPU and press **Run**, or open `/?run` to start at once. Untick a sort to leave it out. The results come out as a Markdown table, followed by every error and warning the page saw: console errors and warnings, GPU errors, and device loss. A step that takes over 30 s, or a lost device, stops the run and says where it stopped. Each cell shows wall ms (median, one submit per sort, including a reset copy of the input) / GPU ms, then the check. GPU ms comes from timestamps around a batch of 100 sorts in one command buffer, minus 100 reset copies, so Chrome's coarse timestamps don't matter. Wall ms is mostly submit overhead (about 0.15–0.2 ms) for anything under 1M keys.
 
 ### Results
 

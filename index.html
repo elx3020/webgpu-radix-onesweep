@@ -9,17 +9,19 @@
       h1 { font-size: 18px; margin: 0 0 4px; }
       p { margin: 4px 0 12px; color: #aaa; max-width: 60rem; line-height: 1.4; }
       label, button { font: inherit; }
-      input { width: 5rem; }
+      input[type=number] { width: 5rem; }
+      #methods label { white-space: nowrap; margin-right: 0.75rem; }
       pre { font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; user-select: text; }
     </style>
   </head>
   <body>
     <h1>WebGPU sort benchmark</h1>
-    <p>three.js CountingSort, webgpu-radix-sort, and our OneSweep with Decoupled Fallback (v1 and v2), on one WebGPU device. Every result is read back and checked. The table below is Markdown: copy it back into the conversation.</p>
+    <p>three.js CountingSort, webgpu-radix-sort, and our OneSweep with Decoupled Fallback (v1 and v2), on one WebGPU device. Every result is read back and checked. Untick a sort to skip it. The output, including the errors and warnings at its end, is Markdown: copy it back into the conversation.</p>
     <p>
       <label>OneSweep spin limit <input id="spin" type="number" min="0" max="4096" value="64" /></label>
       <button id="run" disabled>Run</button>
     </p>
+    <p id="methods"></p>
     <pre id="out">Starting WebGPU…</pre>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -41,16 +41,63 @@ interface Method {
   setup(keys: Uint32Array, bits: number): Runner | undefined;
 }
 
+/** A phase of one method that takes longer than this stops the run: the GPU is probably stuck or lost. */
+const TIMEOUT_MS = 30_000;
+
 const out = document.getElementById('out')!;
 const button = document.getElementById('run') as HTMLButtonElement;
 const spinInput = document.getElementById('spin') as HTMLInputElement;
+const picker = document.getElementById('methods')!;
+/** GPU errors since the last cell, appended to that cell. */
 const errors: string[] = [];
+
+/**
+ * Everything that went wrong, shown under the results the whole time (a hung run never ends), so it
+ * can be copied from a device without developer tools. The browser's own WebGPU messages go only to
+ * its console; GPU errors and device loss arrive here through the device's events.
+ */
+const log: string[] = [];
+let shown = '';
+function show(text: string) {
+  shown = text;
+  out.textContent = `${text}\n### Errors and warnings\n\n${log.length ? log.join('\n') : 'none'}\n`;
+}
+function note(line: string) {
+  log.push(`[${(performance.now() / 1000).toFixed(1)} s] ${line}`);
+  show(shown);
+}
+const describeValue = (value: unknown) => {
+  if (value instanceof Error) return `${value.name}: ${value.message}`;
+  if (typeof value !== 'object' || value === null) return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+};
+for (const level of ['error', 'warn'] as const) {
+  const original = console[level].bind(console);
+  console[level] = (...args: unknown[]) => {
+    note(`console.${level}: ${args.map(describeValue).join(' ')}`);
+    original(...args);
+  };
+}
+addEventListener('error', (event) => note(`uncaught error: ${event.message} (${event.filename}:${event.lineno})`));
+addEventListener('unhandledrejection', (event) => note(`unhandled rejection: ${describeValue(event.reason)}`));
 
 const renderer = new WebGPURenderer({ trackTimestamp: true });
 await renderer.init();
 const device = (renderer.backend as unknown as { device: GPUDevice }).device;
 device.addEventListener('uncapturederror', (event) => {
-  errors.push((event as GPUUncapturedErrorEvent).error.message);
+  const message = (event as GPUUncapturedErrorEvent).error.message;
+  errors.push(message);
+  note(`GPU error: ${message}`);
+});
+/** Why the device was lost, once it is. */
+let lost: string | undefined;
+void device.lost.then((info) => {
+  lost = `device lost (${info.reason}): ${info.message || 'no message'}`;
+  note(lost);
 });
 const timestamps = device.features.has('timestamp-query');
 const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
@@ -294,43 +341,78 @@ function describe(): string {
 
 const format = (ms: number | undefined) => (ms === undefined ? 'n/a' : ms.toFixed(3));
 
+class Stop extends Error {}
+
+/** `promise`, or a Stop once it has taken TIMEOUT_MS. */
+function limit<T>(promise: Promise<T>, what: string): Promise<T> {
+  return Promise.race([promise, new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Stop(`${what} timed out after ${TIMEOUT_MS / 1000} s`)), TIMEOUT_MS);
+  })]);
+}
+
+const picks = methods.map((method) => {
+  const box = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
+  const label = document.createElement('label');
+  label.append(box, ` ${method.name}`);
+  picker.append(label, ' ');
+  return box;
+});
+
 async function runAll() {
   button.disabled = true;
   errors.length = 0;
+  const chosen = methods.filter((_, i) => picks[i].checked);
   let text = describe();
-  out.textContent = text;
-  for (const kind of KINDS) {
-    text += `\n### ${kind.name} keys\n\n| n | ${methods.map((m) => m.name).join(' | ')} |\n|${'---|'.repeat(methods.length + 1)}\n`;
+  let stopped: string | undefined;
+  show(text);
+  run: for (const kind of KINDS) {
+    text += `\n### ${kind.name} keys\n\n| n | ${chosen.map((m) => m.name).join(' | ')} |\n|${'---|'.repeat(chosen.length + 1)}\n`;
     for (const n of SIZES) {
       const keys = randomKeys(n, kind.bits);
       const cells: string[] = [];
-      for (const method of methods) {
-        out.textContent = `${text}| ${n.toLocaleString('en')} | ${cells.join(' | ')} | running ${method.name}…\n`;
-        const runner = method.setup(keys, kind.bits);
-        if (!runner) {
-          cells.push('n/a');
-          continue;
-        }
+      for (const method of chosen) {
+        let current = '';
+        const phase = (name: string) => {
+          current = name;
+          show(`${text}| ${n.toLocaleString('en')} | ${cells.join(' | ')} | running ${method.name}: ${name}…\n`);
+        };
+        let runner: Runner | undefined;
         try {
-          const wall = await measure(() => runner.run());
-          const gpu = await runner.gpuMs();
-          cells.push(`${format(wall)} / ${format(gpu)} ${await runner.check()}`.trim());
+          phase('setup');
+          runner = method.setup(keys, kind.bits);
+          if (!runner) {
+            cells.push('n/a');
+            continue;
+          }
+          phase('wall time');
+          const wall = await limit(measure(() => runner!.run()), `${method.name}, wall time`);
+          phase('gpu time');
+          const gpu = await limit(runner.gpuMs(), `${method.name}, gpu time`);
+          phase('check');
+          const verdict = await limit(runner.check(), `${method.name}, check`);
+          cells.push(`${format(wall)} / ${format(gpu)} ${verdict}`.trim());
         } catch (error) {
-          cells.push(`error: ${(error as Error).message}`);
+          cells.push(`error in ${current}: ${(error as Error).message}`);
+          if (error instanceof Stop) stopped = error.message;
         } finally {
-          runner.dispose();
+          runner?.dispose();
         }
         if (errors.length) cells[cells.length - 1] += ` (GPU error: ${errors.splice(0).join('; ')})`;
+        stopped ??= lost;
+        if (stopped) {
+          text += `| ${n.toLocaleString('en')} | ${cells.join(' | ')} |\n`;
+          break run;
+        }
       }
       text += `| ${n.toLocaleString('en')} | ${cells.join(' | ')} |\n`;
-      out.textContent = text;
+      show(text);
     }
   }
-  out.textContent = `${text}\nDone.`;
+  show(stopped ? `${text}\nStopped: ${stopped.replace(/\.$/, '')}. Reload the page before running again.\n` : `${text}\nDone.\n`);
   button.disabled = false;
 }
 
 button.addEventListener('click', () => void runAll());
 button.disabled = false;
-out.textContent = `${describe()}\nPress Run.`;
+show(`${describe()}\nPress Run.`);
 if (new URLSearchParams(location.search).has('run')) void runAll();
