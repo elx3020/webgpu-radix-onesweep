@@ -1,9 +1,9 @@
 {
-  "name": "@fabric-shading/example-sort-bench",
+  "name": "webgpu-radix-onesweep",
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Spike: GPU sort benchmark (three.js CountingSort, webgpu-radix-sort, OneSweep with decoupled fallback)",
+  "description": "WebGPU radix sort with one sweep",
   "scripts": {
     "dev": "vite",
     "dev:phone": "vite --mode phone",
