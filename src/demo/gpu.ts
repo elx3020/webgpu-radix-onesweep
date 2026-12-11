@@ -54,25 +54,27 @@ export function makeData(device: GPUDevice, keys: Uint32Array, bits: number): Da
   };
   const source = { keys: upload(keys), values: upload(values) };
   const target = { keys: upload(keys), values: upload(values) };
-  const download = async (buffer: GPUBuffer) => {
-    const read = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const encoder = device.createCommandEncoder();
-    encoder.copyBufferToBuffer(buffer, 0, read, 0, n * 4);
-    device.queue.submit([encoder.finish()]);
-    await read.mapAsync(GPUMapMode.READ);
-    const array = new Uint32Array(read.getMappedRange().slice(0));
-    read.destroy();
-    return array;
-  };
   return {
     device, n, bits, keys, source, target,
     reset(encoder) {
       encoder.copyBufferToBuffer(source.keys, 0, target.keys, 0, n * 4);
       encoder.copyBufferToBuffer(source.values, 0, target.values, 0, n * 4);
     },
-    read: async () => [await download(target.keys), await download(target.values)],
+    read: async () => [await download(device, target.keys, n), await download(device, target.values, n)],
     dispose() {
       for (const buffer of [source.keys, source.values, target.keys, target.values]) buffer.destroy();
     },
   };
+}
+
+/** The first n words of a buffer, read back. */
+export async function download(device: GPUDevice, buffer: GPUBuffer, n: number): Promise<Uint32Array> {
+  const read = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(buffer, 0, read, 0, n * 4);
+  device.queue.submit([encoder.finish()]);
+  await read.mapAsync(GPUMapMode.READ);
+  const array = new Uint32Array(read.getMappedRange().slice(0));
+  read.destroy();
+  return array;
 }
